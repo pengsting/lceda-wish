@@ -1,0 +1,27 @@
+# 运行产物与临时文件
+out/
+build/
+tmp/
+*.log
+
+# 本地测试工程（生成的中间产物不入库，只提输入与断言）
+.cli-test/
+cases/*/out/
+
+# 依赖
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 二进制与大文件
+*.exe
+*.msi
+*.zip
+*.7z
