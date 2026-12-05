@@ -1,0 +1,167 @@
+var DESIGN = __DESIGN_JSON__;
+
+var out = { steps: [], pins: {}, flags: [], netlist: '', drc: null, error: null };
+
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
+function delay(ms, tag) {
+  return new Promise(function (r) { eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, r); });
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(1500, 'init');
+
+var boards = [];
+for (var a = 0; a < 8; a++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(got) && got.length) { boards = got; break; }
+  await delay(800, 'board-wait');
+}
+function pickComplete(list) {
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].schematic && list[i].pcb) return list[i];
+  }
+  return null;
+}
+var board = pickComplete(boards);
+if (!board) {
+  var cb = await eda.dmt_Board.createBoard();
+  out.steps.push('createBoard=' + JSON.stringify(cb && (cb.ok === undefined ? cb : cb.ok)));
+  await eda.dmt_Project.waitForReady();
+  for (var retry = 0; retry < 6 && !board; retry++) {
+    await delay(1500, 'board-created');
+    var again = await eda.dmt_Board.getAllBoardsInfo();
+    boards = Array.isArray(again) ? again : [];
+    board = pickComplete(boards);
+  }
+}
+if (!board) {
+  var diag = [];
+  for (var d = 0; d < boards.length; d++) {
+    diag.push((boards[d].name || '?') + '[sch:' + (boards[d].schematic ? boards[d].schematic.name : '-') +
+      ',pcb:' + (boards[d].pcb ? boards[d].pcb.name : '-') + ']');
+  }
+  return JSON.stringify({ error: '没有同时带原理图和 PCB 的板子', boards: diag, steps: out.steps });
+}
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var p = 0; p < pages.length; p++) {
+  if (pages[p].parentSchematicUuid === board.schematic.uuid) { page = pages[p]; break; }
+}
+if (!page) fail('page', '原理图没有图页');
+
+var ID = {
+  projectId: board.parentProjectUuid,
+  schematicName: board.schematic.name,
+  pageName: page.name
+};
+out.steps.push('board=' + board.name + ' page=' + page.name);
+
+var placed = {};
+for (var i = 0; i < DESIGN.components.length; i++) {
+  var c = DESIGN.components[i];
+  var dev = await eda.lib_Device.getByLcscIds(c.lcsc);
+  if (!dev) fail('lcsc', c.lcsc);
+  var r = await eda.sch_SourcePrimitiveComponent.add({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    libraryUuid: dev.libraryUuid, name: dev.name, x: c.x, y: c.y, designator: c.designator
+  });
+  if (!r || !r.ok) fail('place ' + c.designator, JSON.stringify(r && r.error));
+  var pid = r.value.primitiveId;
+  var geo = await eda.sch_SourcePin.getGeometry({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName, primitiveId: pid
+  });
+  var pins = geo && geo.ok ? (geo.value || []) : [];
+  placed[c.designator] = { primitiveId: pid, pins: pins };
+  for (var q = 0; q < pins.length; q++) {
+    out.pins[c.designator + '.' + pins[q].pinNumber] = { x: pins[q].x, y: pins[q].y };
+  }
+}
+
+// 四个组合一起试：地符号 rot0/rot180、电源符号 rot0/rot180，各挂到不同引脚上
+var trials = [
+  { ref: 'R1.1', type: 'GROUND', rotation: 0 },
+  { ref: 'C1.1', type: 'GROUND', rotation: 180 },
+  { ref: 'R1.2', type: 'POWER', rotation: 0 },
+  { ref: 'C1.2', type: 'POWER', rotation: 180 }
+];
+
+for (var t = 0; t < trials.length; t++) {
+  var tr = trials[t];
+  var pin = out.pins[tr.ref];
+  if (!pin) { out.flags.push({ ref: tr.ref, error: '没有该引脚坐标' }); continue; }
+  var res = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    type: tr.type === 'GROUND'
+      ? ESCH_SourcePrimitiveComponentNetFlagType.GROUND
+      : ESCH_SourcePrimitiveComponentNetFlagType.POWER,
+    net: tr.type === 'GROUND' ? 'GND' : '+3V3',
+    x: pin.x, y: pin.y, rotation: tr.rotation
+  });
+  out.flags.push({
+    ref: tr.ref, type: tr.type, rotation: tr.rotation,
+    ok: !!(res && res.ok),
+    primitiveId: res && res.ok ? res.value.primitiveId : null,
+    error: res && !res.ok ? res.error : null
+  });
+}
+
+await delay(1500, 'flag-settled');
+
+// 回读符号自身的引脚位置，看锚点到底落在哪
+for (var f = 0; f < out.flags.length; f++) {
+  if (!out.flags[f].primitiveId) continue;
+  var g = await eda.sch_SourcePin.getGeometry({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    primitiveId: out.flags[f].primitiveId
+  });
+  out.flags[f].ownPins = g && g.ok ? (g.value || []) : null;
+}
+
+// 决定性问题：符号是挂"引脚"上算数，还是必须挂在"线端"上算数？
+// 左边一组：符号直接压引脚（已在上面做过）+ 不连线
+// 右边一组：引脚先出一小段短线，符号挂在短线末端
+out.stubTests = [];
+var stubTargets = [
+  { ref: 'R1.2', type: 'POWER', net: '+3V3', dir: [0, -1] },
+  { ref: 'C1.2', type: 'POWER', net: '+3V3', dir: [0, -1] },
+  { ref: 'C1.1', type: 'GROUND', net: 'GND', dir: [0, 1] }
+];
+for (var st = 0; st < stubTargets.length; st++) {
+  var T = stubTargets[st];
+  var pin = out.pins[T.ref];
+  if (!pin) continue;
+  var L = 10;
+  var ex = pin.x + T.dir[0] * L, ey = pin.y + T.dir[1] * L;
+  var w = await eda.sch_SourcePrimitiveWire.add({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    line: [pin.x, pin.y, ex, ey]
+  });
+  var fl = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    type: T.type === 'GROUND'
+      ? ESCH_SourcePrimitiveComponentNetFlagType.GROUND
+      : ESCH_SourcePrimitiveComponentNetFlagType.POWER,
+    net: T.net, x: ex, y: ey, rotation: T.dir[1] > 0 ? 0 : 180
+  });
+  out.stubTests.push({ ref: T.ref, wire: !!(w && w.ok), flag: !!(fl && fl.ok) });
+}
+await delay(1500, 'stub-settled');
+
+var tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (tab) {
+  await eda.dmt_EditorControl.waitForDocumentReady(tab);
+  await eda.sch_Document.waitForAllDocsConsistent();
+}
+var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+if (nf) out.netlist = String((await nf.text()) || '');
+var drc = await eda.sch_Drc.check(true, false, true);
+var arr = Array.isArray(drc) ? drc : [];
+out.drc = arr.length;
+out.drcItems = arr.slice(0, 12).map(function (it) {
+  var prims = (it.primitives || []).map(function (p) { return (p.designator || '') + '.' + (p.name || ''); });
+  return { type: it.type, rule: it.rule || it.name, prims: prims };
+});
+out.netlistTail = out.netlist.slice(-1200);
+
+return JSON.stringify(out);

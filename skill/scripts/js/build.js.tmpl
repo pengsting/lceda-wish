@@ -1,4 +1,5 @@
 var DESIGN = __DESIGN_JSON__;
+__ROUTER_JS__
 
 var out = {
   projectUuid: null,
@@ -125,6 +126,209 @@ for (var k = 0; k < DESIGN.components.length; k++) {
   }
 }
 
+out.pinMap = pinMap;
+
+// ---- 贴脚摆放：去耦电容紧贴它要去的那个电源脚
+// 依据（真人画法）：电容与芯片脚之间只留一格，连线就是一根直的，没必要拐台阶。
+// 同一侧多个电容按脚的位置排开；挤在一列的，按 y 至少隔 40 依次外移一列，避免符号叠住。
+function manhattan(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+
+if (DESIGN.autoPlace === true) {
+  var pinCnt = {}, compOf = {};
+  for (var pk in pinMap) {
+    var pd = pk.split('.')[0];
+    pinCnt[pd] = (pinCnt[pd] || 0) + 1;
+  }
+  for (var oc0 = 0; oc0 < out.components.length; oc0++) {
+    compOf[out.components[oc0].designator] = out.components[oc0];
+  }
+  var core = null, coreN = -1;
+  for (var cd in pinCnt) {
+    if (pinCnt[cd] > coreN) { coreN = pinCnt[cd]; core = cd; }
+  }
+  var sidesPre = ORTHO.pinSides(pinMap).sides;
+  var gap = 20, rowStep = 40;
+  var occupied = [];
+  out.autoPlace = { core: core, moves: [] };
+
+  // 先算好每个外围件该去哪、要不要转 180°
+  var plans = [];
+  for (var ci = 0; ci < DESIGN.components.length; ci++) {
+    var part = DESIGN.components[ci], mine = part.designator;
+    if (mine === core) continue;
+
+    var link = null, linkRank = 99;
+    for (var wi = 0; wi < DESIGN.wires.length; wi++) {
+      var ww = DESIGN.wires[wi];
+      var aMine = ww.pins[0].split('.')[0] === mine, bMine = ww.pins[1].split('.')[0] === mine;
+      if (!aMine && !bMine) continue;
+      var other = aMine ? ww.pins[1] : ww.pins[0];
+      if (other.split('.')[0] !== core) continue;
+      var nc = ORTHO.netClass(String(ww.net));
+      var rank = nc === 'supply' ? 0 : nc === 'signal' ? 1 : 2;
+      if (rank < linkRank) { linkRank = rank; link = { own: aMine ? ww.pins[0] : ww.pins[1], other: other }; }
+    }
+    if (!link) continue;
+
+    var tp = pinMap[link.other], op = pinMap[link.own];
+    if (!tp || !op) continue;
+    var offX = op.x - part.x, offY = op.y - part.y;
+    var side = sidesPre[link.other] || 'L';
+    var needRot = (side === 'R' && offX > 0) || (side === 'L' && offX < 0);
+    var effOff = needRot ? -offX : offX;
+    var nx, ny, stepX = 0, stepY = 0;
+
+    if (side === 'L' || side === 'R') {
+      nx = (side === 'L' ? tp.x - gap : tp.x + gap) - effOff;
+      ny = tp.y - offY;
+      stepX = (side === 'L' ? -rowStep : rowStep);
+    } else {
+      nx = tp.x - effOff;
+      ny = (side === 'T' ? tp.y - gap : tp.y + gap) - (needRot ? -offY : offY);
+      stepY = (side === 'T' ? -rowStep : rowStep);
+    }
+
+    // 两脚器件本体 40 宽：同排横向不足 60、上下不足 20 就会引脚相撞（会静默并网）
+    for (var guard = 0; guard < 12; guard++) {
+      var clash = false;
+      for (var oi = 0; oi < occupied.length; oi++) {
+        if (Math.abs(occupied[oi].y - ny) < 20 && Math.abs(occupied[oi].x - nx) < 60) { clash = true; break; }
+      }
+      if (!clash) break;
+      nx += stepX;
+      ny += stepY;
+    }
+    occupied.push({ x: nx, y: ny });
+    plans.push({ designator: mine, x: nx, y: ny, rotation: needRot ? 180 : 0 });
+  }
+
+  // 落地：删掉临时位置的器件，按算好的坐标重新放。
+  // 不走 update：实测 update 会把 Device/Footprint 属性清掉，DRC 直接 MISSDEVICE 致命错误。
+  for (var pl = 0; pl < plans.length; pl++) {
+    var mv = plans[pl], old = compOf[mv.designator];
+    if (!old) continue;
+    try {
+      await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName,
+        pageName: ID.pageName, primitiveId: old.primitiveId
+      });
+    } catch (e) { out.autoPlace.removeErr = String(e && e.message); }
+
+    var dev2 = await eda.lib_Device.getByLcscIds(old.lcsc);
+    var again = await eda.sch_SourcePrimitiveComponent.add({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      libraryUuid: dev2.libraryUuid, name: dev2.name,
+      x: mv.x, y: mv.y, designator: mv.designator, rotation: mv.rotation
+    });
+    if (!again || !again.ok) fail('autoPlace ' + mv.designator, JSON.stringify(again && again.error));
+
+    old.primitiveId = again.value.primitiveId;
+    for (var ok2 in pinMap) {
+      if (ok2.split('.')[0] === mv.designator) delete pinMap[ok2];
+    }
+    var geo3 = await eda.sch_SourcePin.getGeometry({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      primitiveId: old.primitiveId
+    });
+    var pl3 = geo3 && geo3.ok ? (geo3.value || []) : [];
+    for (var g3 = 0; g3 < pl3.length; g3++) {
+      pinMap[mv.designator + '.' + pl3[g3].pinNumber] = { x: pl3[g3].x, y: pl3[g3].y };
+    }
+    out.autoPlace.moves.push({ designator: mv.designator, to: [mv.x, mv.y], rotation: mv.rotation });
+  }
+  out.pinMap = pinMap;
+}
+
+// ---- 电源/地：能挂符号就不拉线（真人画法）
+// 规则：地一律挂符号；电源只在"离得近"时保留短线（去耦那段），远的也挂符号。
+var USE_FLAGS = DESIGN.powerFlags === true;
+var keepSpan = DESIGN.keepPowerSpan || 60;
+var droppedWire = {};
+var flagsNeeded = {};
+
+if (USE_FLAGS) {
+  for (var dn = 0; dn < DESIGN.wires.length; dn++) {
+    var dw = DESIGN.wires[dn];
+    var dnet = String(dw.net);
+    var dcls = ORTHO.netClass(dnet);
+    if (dcls === 'signal') continue;
+    var da = pinMap[dw.pins[0]], db = pinMap[dw.pins[1]];
+    if (!da || !db) continue;
+    var span = manhattan(da, db);
+    if (dcls === 'ground' || span > keepSpan) {
+      droppedWire[dn] = true;
+      flagsNeeded[dw.pins[0]] = dnet;
+      flagsNeeded[dw.pins[1]] = dnet;
+    }
+  }
+  // 每个电源网至少留一个符号，否则 DRC 会说这个网没有电源驱动
+  var supplyNets = {};
+  for (var sn = 0; sn < DESIGN.wires.length; sn++) {
+    var snet = String(DESIGN.wires[sn].net);
+    if (ORTHO.netClass(snet) !== 'supply') continue;
+    supplyNets[snet] = supplyNets[snet] || [];
+    for (var sp = 0; sp < DESIGN.wires[sn].pins.length; sp++) {
+      if (supplyNets[snet].indexOf(DESIGN.wires[sn].pins[sp]) < 0) supplyNets[snet].push(DESIGN.wires[sn].pins[sp]);
+    }
+  }
+  for (var sn2 in supplyNets) {
+    var covered = false;
+    for (var fi = 0; fi < supplyNets[sn2].length; fi++) {
+      if (flagsNeeded[supplyNets[sn2][fi]] === sn2) { covered = true; break; }
+    }
+    if (!covered && supplyNets[sn2].length) flagsNeeded[supplyNets[sn2][0]] = sn2;
+  }
+}
+
+var sides = ORTHO.pinSides(pinMap).sides;
+// 符号朝向跟着引脚所在边，朝外挂
+var ROT_POWER = { T: 0, B: 180, L: 270, R: 90 };
+var ROT_GROUND = { T: 180, B: 0, L: 270, R: 90 };
+var OUT_DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
+out.flags = [];
+out.stubWires = [];
+
+// 实测结论：网络符号必须挂在线端才成立。直接压在引脚上：
+//   ① 网表不认这个脚（CHECKFLOATPIN）② 符号本体与引脚重叠（OVERLAPPIN 致命错误）
+// 所以每个要挂符号的脚，先朝外引一格短线，符号放在短线末端。
+var STUB = 10;
+for (var fr in flagsNeeded) {
+  var pt = pinMap[fr];
+  if (!pt) continue;
+  var fnet = flagsNeeded[fr];
+  var fsd = sides[fr] || 'L';
+  var dir = OUT_DIR[fsd];
+  var ex = pt.x + dir[0] * STUB, ey = pt.y + dir[1] * STUB;
+
+  var stub = await eda.sch_SourcePrimitiveWire.add({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    line: [pt.x, pt.y, ex, ey],
+    net: fnet
+  });
+  if (!stub || !stub.ok) fail('stub ' + fr, JSON.stringify(stub && stub.error));
+  out.stubWires.push({ ref: fr, net: fnet, line: [pt.x, pt.y, ex, ey] });
+
+  var fres = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    type: ORTHO.netClass(fnet) === 'ground'
+      ? ESCH_SourcePrimitiveComponentNetFlagType.GROUND
+      : ESCH_SourcePrimitiveComponentNetFlagType.POWER,
+    net: fnet,
+    x: ex,
+    y: ey,
+    rotation: (ORTHO.netClass(fnet) === 'ground' ? ROT_GROUND : ROT_POWER)[fsd]
+  });
+  out.flags.push({
+    ref: fr, net: fnet, side: fsd, at: [ex, ey],
+    ok: !!(fres && fres.ok),
+    err: fres && !fres.ok ? fres.error : null
+  });
+}
+
 function pathOf(pa, pb, via) {
   // via 是需求单里显式给的折点，用来绕开中途的其他引脚
   var pts = [{ x: pa.x, y: pa.y }];
@@ -142,31 +346,58 @@ function pathOf(pa, pb, via) {
   return line;
 }
 
-for (var n = 0; n < DESIGN.wires.length; n++) {
-  var w = DESIGN.wires[n];
-  var pa = pinMap[w.pins[0]];
-  var pb = pinMap[w.pins[1]];
-  if (!pa) fail('wire ' + w.net, '找不到引脚 ' + w.pins[0]);
-  if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
+// ---- 连线：自动布线优先；需求单里手给的折点作为退路
+var wireJobs = [];
+var remainWires = [];
+for (var rn = 0; rn < DESIGN.wires.length; rn++) {
+  if (droppedWire[rn]) continue;
+  remainWires.push(DESIGN.wires[rn]);
+}
 
-  var line;
-  if (w.via && w.via.length) {
-    line = pathOf(pa, pb, w.via);
-  } else if (pa.x === pb.x || pa.y === pb.y) {
-    line = [pa.x, pa.y, pb.x, pb.y];
-  } else {
-    line = [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+if (DESIGN.autoRoute === true) {
+  var ropts = {};
+  for (var rk in (DESIGN.routeOptions || {})) ropts[rk] = DESIGN.routeOptions[rk];
+  ropts.reserved = out.stubWires.map(function (x) { return { net: x.net, line: x.line }; });
+  // 电源/地已经靠符号并网，同名短支路各自独立，不要再并成一条干线
+  if (USE_FLAGS) ropts.keepPairWires = true;
+  var plan = ORTHO.route({ pins: pinMap, wires: remainWires, options: ropts });
+  out.router = {
+    stats: plan.stats,
+    violations: plan.violations,
+    problems: plan.problems,
+    routes: plan.routes.map(function (r) {
+      return { net: r.net, from: r.from, to: r.to, line: r.line };
+    })
+  };
+  for (var pr = 0; pr < plan.routes.length; pr++) {
+    wireJobs.push({ net: plan.routes[pr].net, line: plan.routes[pr].line, auto: true });
   }
+} else {
+  for (var n = 0; n < remainWires.length; n++) {
+    var w = remainWires[n];
+    var pa = pinMap[w.pins[0]];
+    var pb = pinMap[w.pins[1]];
+    if (!pa) fail('wire ' + w.net, '找不到引脚 ' + w.pins[0]);
+    if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
+    var line;
+    if (w.via && w.via.length) line = pathOf(pa, pb, w.via);
+    else if (pa.x === pb.x || pa.y === pb.y) line = [pa.x, pa.y, pb.x, pb.y];
+    else line = [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+    wireJobs.push({ net: w.net, line: line, auto: false });
+  }
+}
 
+for (var wj = 0; wj < wireJobs.length; wj++) {
+  var job = wireJobs[wj];
   var wr = await eda.sch_SourcePrimitiveWire.add({
     projectId: ID.projectId,
     schematicName: ID.schematicName,
     pageName: ID.pageName,
-    line: line,
-    net: w.net
+    line: job.line,
+    net: job.net
   });
-  if (!wr || !wr.ok) fail('wire ' + w.net, JSON.stringify(wr && wr.error));
-  out.wires.push({ net: w.net, primitiveId: wr.value.primitiveId, line: line });
+  if (!wr || !wr.ok) fail('wire ' + job.net, JSON.stringify(wr && wr.error));
+  out.wires.push({ net: job.net, primitiveId: wr.value.primitiveId, line: job.line, auto: job.auto });
 }
 
 var schTab = await eda.dmt_EditorControl.openDocument(page.uuid);
@@ -193,6 +424,12 @@ for (var u = 0; u < out.components.length; u++) {
   }
 }
 
+// 器件重叠自检：用户肉眼看到"符号叠在一起"这件事，EDA 有现成接口，直接当判据
+try {
+  var ov = await eda.sch_Document.checkComponentOverlaps();
+  out.overlaps = ov && ov.ok ? (ov.value || {}) : { error: ov && ov.error };
+} catch (e) { out.overlaps = { error: String(e && e.message) }; }
+
 var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
 if (!nf) fail('netlist', '返回 undefined，原理图可能未激活');
 out.netlist = String((await nf.text()) || '');
@@ -211,7 +448,10 @@ if (!pcbTab) fail('openPcb', '打开 PCB 失败');
 await eda.dmt_EditorControl.waitForDocumentReady(pcbTab);
 await delay(800, 'pcb-open');
 
-out.pcb.imported = !!(await eda.pcb_Document.importChanges(undefined, true));
+try {
+  out.pcb.importRaw = await eda.pcb_Document.importChanges(undefined, true);
+} catch (e) { out.pcb.importErr = String(e && e.message); }
+out.pcb.imported = !!out.pcb.importRaw;
 await delay(2000, 'pcb-import');
 
 function readBBox() {
@@ -233,7 +473,14 @@ function readBBox() {
 }
 
 var b0 = await readBBox();
-if (!isFinite(b0.minX)) fail('frame', '未读到 PCB 器件坐标');
+out.pcb.componentCount = await eda.pcb_PrimitiveComponent.getAll().then(function (l) {
+  return Array.isArray(l) ? l.length : -1;
+});
+if (!isFinite(b0.minX)) {
+  // 不直接抛错：先把 PCB 现场数据带回去，才看得出是导入没成功还是坐标读不到
+  out.pcb.frameSkipped = true;
+  return JSON.stringify(out);
+}
 
 // 板框直接把导入时的实际布局包住，留足余量；不再手工挪器件
 // 单位坑：PCB 源数据坐标是 0.1mm，不是 mm（布线作业日志里 pin center 用 µm 可反推，

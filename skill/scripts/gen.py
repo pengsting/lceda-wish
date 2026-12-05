@@ -25,6 +25,7 @@ import design_check
 
 BUILD_TEMPLATE = os.path.join(HERE, "js", "build.js.tmpl")
 CREATE_TEMPLATE = os.path.join(HERE, "js", "create_project.js.tmpl")
+ROUTER_JS = os.path.join(HERE, "js", "orthorouter.js")
 
 DEFAULT_PREFIX = "preston"
 
@@ -72,7 +73,11 @@ def unique_title(design, prefix):
 def render(template_path, design):
     with open(template_path, encoding="utf-8") as f:
         tpl = f.read()
-    return tpl.replace("__DESIGN_JSON__", json.dumps(design, ensure_ascii=False))
+    tpl = tpl.replace("__DESIGN_JSON__", json.dumps(design, ensure_ascii=False))
+    if "__ROUTER_JS__" in tpl:
+        with open(ROUTER_JS, encoding="utf-8") as f:
+            tpl = tpl.replace("__ROUTER_JS__", f.read())
+    return tpl
 
 
 def parse_netlist(text):
@@ -210,8 +215,13 @@ def verify(design, result):
         expected_nets.setdefault(w["net"], set()).update(
             tuple(p.split(".", 1)) for p in w["pins"]
         )
+    flags_mode = design.get("powerFlags") is True
     for name, expected in expected_nets.items():
         if name not in nets:
+            # 挂了电源/地符号、且这个网只有一个脚时，网表不列它是正常的
+            if flags_mode and len(expected) < 2:
+                warnings.append(f"网络 {name} 只有一个引脚，已用符号标注，网表未列出")
+                continue
             problems.append(f"网表缺少网络 {name}")
             continue
         actual = set(nets[name])
@@ -224,6 +234,27 @@ def verify(design, result):
             if extra:
                 detail.append("多出 " + ", ".join(sorted(".".join(x) for x in extra)))
             problems.append(f"网络 {name} 引脚不匹配：" + "；".join(detail))
+
+    # 自动布线自检：零交叉/零重叠/零压脚是硬判据，出问题必须 FAIL，不能靠肉眼看
+    router = result.get("router") or {}
+    if router:
+        for v in (router.get("violations") or [])[:6]:
+            problems.append(f"自动布线违规：{v}")
+        for p2 in (router.get("problems") or [])[:6]:
+            problems.append(f"自动布线未接通：{p2}")
+
+    ov = result.get("overlaps") or {}
+    if ov.get("error"):
+        warnings.append(f"器件重叠检查未取到结果：{ov.get('error')}")
+    else:
+        for o in (ov.get("overlaps") or [])[:5]:
+            problems.append(f"原理图器件重叠：{json.dumps(o, ensure_ascii=False)}")
+        if ov.get("uncheckedComponents"):
+            warnings.append(f"有 {len(ov['uncheckedComponents'])} 个器件未取得包围盒，重叠检查不完整")
+
+    for f in result.get("flags") or []:
+        if not f.get("ok"):
+            problems.append(f"电源符号放置失败：{f.get('ref')} / {f.get('net')} → {f.get('err')}")
 
     artifacts = result.get("artifacts") or {}
     for key, label in (("bom", "BOM"), ("pickplace", "坐标文件"), ("gerber", "Gerber")):
@@ -510,6 +541,15 @@ def main():
         span = "未知"
     print(f"PCB     : 导入 {pcb.get('imported')} / 布线 {routing.get('successNetsCount')}"
           f" of {routing.get('totalNetsCount')} / 板框 {span}")
+
+    flags = result.get("flags") or []
+    if flags:
+        print(f"电源符号: {len(flags)} 个（{sum(1 for f in flags if f.get('ok'))} 个成功）")
+    router = result.get("router") or {}
+    if router:
+        st = router.get("stats") or {}
+        print(f"自动布线: {st.get('routed')} 段 / 总长 {st.get('totalLength')} / "
+              f"拐点 {st.get('bends')} / 自检违规 {st.get('violations')}")
 
     if written:
         print(f"制造文件: {artifact_dir}")

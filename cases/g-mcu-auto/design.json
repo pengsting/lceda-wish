@@ -1,0 +1,46 @@
+{
+  "title": "stm32f103rct6-minsys-auto",
+  "description": "STM32F103RCT6 最小系统（全自动版）：电容贴脚摆放、电源/地挂符号、其余正交自动布线，需求单里不写任何折点",
+  "powerFlags": true,
+  "autoPlace": true,
+  "autoRoute": true,
+  "keepPowerSpan": 60,
+  "routeOptions": {
+    "pitch": 10,
+    "bendCost": 12
+  },
+  "board": {
+    "marginX": 20,
+    "marginY": 20
+  },
+  "allowWarningsNote": {
+    "CHECKFLOATPIN": "本版只验最小系统（供电+去耦+BOOT0）。STM32 有 51 个 I/O，未引出的脚按数据手册就该悬空，不是漏接；SWD 与 HSE 在下一版补",
+    "ATTRMATCHCODE": "立创库 C14663 的符号属性码与器件属性码不一致，属库数据问题，不影响电气连接"
+  },
+  "allowWarnings": [
+    "CHECKFLOATPIN",
+    "ATTRMATCHCODE"
+  ],
+  "components": [
+    { "designator": "U1", "lcsc": "C8323", "x": 600, "y": 400 },
+    { "designator": "C1", "lcsc": "C14663", "x": 700, "y": 260 },
+    { "designator": "C2", "lcsc": "C14663", "x": 500, "y": 240 },
+    { "designator": "C3", "lcsc": "C14663", "x": 700, "y": 480 },
+    { "designator": "C4", "lcsc": "C14663", "x": 500, "y": 560 },
+    { "designator": "R1", "lcsc": "C25804", "x": 500, "y": 620 }
+  ],
+  "wires": [
+    { "pins": ["C1.2", "U1.32"], "net": "+3V3" },
+    { "pins": ["C1.1", "U1.31"], "net": "GND" },
+    { "pins": ["C2.2", "U1.19"], "net": "+3V3" },
+    { "pins": ["C2.1", "U1.18"], "net": "GND" },
+    { "pins": ["C3.2", "U1.48"], "net": "+3V3" },
+    { "pins": ["C3.1", "U1.47"], "net": "GND" },
+    { "pins": ["C4.2", "U1.64"], "net": "+3V3" },
+    { "pins": ["C4.1", "U1.63"], "net": "GND" },
+    { "pins": ["U1.13", "U1.19"], "net": "+3V3" },
+    { "pins": ["U1.12", "U1.31"], "net": "GND" },
+    { "pins": ["R1.2", "U1.60"], "net": "BOOT0" },
+    { "pins": ["R1.1", "U1.63"], "net": "GND" }
+  ]
+}

@@ -1,0 +1,41 @@
+=== 环境自检 ===
+  [OK] lceda-pro 可执行文件: D:\lceda-pro\lceda-pro.exe
+  [OK] 客户端版本: 4.1.126（要求 >= 4.1.94）
+  [OK] 编辑器端点: 已连通
+  [OK] 版本一致性: bridge=4.1.126.e878aa07
+工程: preston-flag-probe-6
+
+引脚坐标:
+  R1.2   (320, 200)
+  R1.1   (280, 200)
+  C1.1   (280, 300)
+  C1.2   (320, 300)
+
+符号放置:
+  R1.1  GROUND  rot=0    ok=True id=c2b552cd729fe50c err=None
+        自身引脚 1 @ (280, 200)
+  C1.1  GROUND  rot=180  ok=True id=8c8196f959a8c1f8 err=None
+        自身引脚 1 @ (280, 300)
+  R1.2  POWER   rot=0    ok=True id=0a6ee67fdbd8bc4d err=None
+        自身引脚 1 @ (320, 200)
+  C1.2  POWER   rot=180  ok=True id=48405d27138d9a55 err=None
+        自身引脚 1 @ (320, 300)
+
+自动命名的导线: None
+
+网表网络段:
+(
++3V3 
+R1-2 0603WAF1002T5E-2 Input   
+C1-2 CC0603KRX7R9BB104-2 Passive 
+)
+(
+GND 
+C1-1 CC0603KRX7R9BB104-1 Passive 
+)
+
+原理图 DRC: 4
+  warn SHOWDANDLING ['.$1N3']
+  fatalError OVERLAPPIN ['R1.1(1)', '.$1I4P15(Pin1)']
+  warn ATTRMATCHCODE ['.C1($1I3)']
+  warn CHECKFLOATPIN ['R1.1']
