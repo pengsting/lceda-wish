@@ -62,10 +62,10 @@ lceda-wish/
 ├── README.md              本文件
 ├── ACCEPTANCE.md          目标验收表（量化指标）
 ├── docs/
+│   ├── api-notes.md       接口与坑速查（按模块）
 │   ├── research-notes/    实测记录与踩坑
 │   ├── design-contract.md 约束账本格式规范
-│   ├── error-playbook.md  修复策略库（已迁至 skill/references）
-│   └── convergence.md     收敛判据与止损规则（待写）
+│   └── convergence.md     收敛判据与止损规则
 ├── skill/
 │   ├── SKILL.md           给 AI 的作业指导书
 │   ├── references/
@@ -116,8 +116,9 @@ cd cases/a-coldstart && bash run.sh   # 从零生成：原理图 + PCB + 制造�
 cd cases/b-revise   && bash run.sh   # 增量改版：锁定部分零改动
 cd cases/c-converge && bash run.sh   # 闭环收敛：1 条报错 -> 0 条
 
-# 反向验证：限制 0 轮，必须报 FAIL 而不是谎报通过
-cd cases/c-converge && bash run.sh --max-rounds 0
+# 反向验证（两条底线，都必须是 FAIL）
+cd cases/c-converge && bash run.sh --max-rounds 0   # 不做修复，不许报通过
+cd cases/c-converge && bash run-safety.sh           # 动作必定失败，2 轮后必须止损
 ```
 
 每个案例的最后一行是 `=== 判定: PASS ===`（或 FAIL 加具体原因），退出码 0 / 1。

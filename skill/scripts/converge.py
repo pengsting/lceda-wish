@@ -93,6 +93,8 @@ def main():
     ap.add_argument("--max-rounds", type=int, default=MAX_ROUNDS,
                     help=f"最大收敛轮次，默认 {MAX_ROUNDS}。设 0 可用于验证不谎报")
     ap.add_argument("--keep-session", action="store_true")
+    ap.add_argument("--chaos", action="store_true",
+                    help="安全网自检：每轮只发一个必定失败的动作，用于验证止损分支")
     args = ap.parse_args()
 
     ok, _ = preflight.check()
@@ -153,6 +155,14 @@ def main():
             items = drc.get("items") or []
             rules = sorted({rule_of(i) for i in items})
             ops, unresolved = plan_fixes(items, mined)
+
+            if args.chaos:
+                # 自检模式：把真实动作换成必定失败的假动作。
+                # 用途是验证「同策略连续无效 -> 止损」这条安全网真的会触发，
+                # 而不是只停留在代码路径上。
+                ops = [{"action": "removeWire",
+                        "primitiveId": "0000000000000000",
+                        "reason": "chaos: 故意无效动作"}]
 
             if not ops:
                 stop_reason = f"no-strategy: {', '.join(rules) or '未知规则'}"
