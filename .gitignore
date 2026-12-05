@@ -34,3 +34,5 @@ demo/raw/
 # 本地模型配置（含密钥，务必不要提交）
 demo/model.env
 model.env
+_render.png
+out_probe_flag.txt

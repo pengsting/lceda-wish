@@ -191,22 +191,24 @@ def verify(design, result):
             f"整类声明：{rule} × {c['groups']} 组 / 共 {c['pins']} 个引脚"
             "（理由见需求单 allowWarningsNote）")
 
-    pcb = result.get("pcb") or {}
-    pdrc = pcb.get("drc") or {}
-    if not pcb.get("imported"):
-        problems.append("原理图器件未导入 PCB")
-    if not pcb.get("zoomOk"):
-        problems.append("板框未被识别（zoomToBoardOutline 失败），布线无从谈起")
-    if pdrc.get("count", -1) != 0:
-        problems.append(f"PCB DRC 未清零：{pdrc.get('count')} 条 "
-                        f"{json.dumps(pdrc.get('byType') or {}, ensure_ascii=False)}")
-    routing = pcb.get("routing") or {}
-    if routing.get("successNetsCount", 0) < routing.get("totalNetsCount", 0):
-        failed = routing.get("failedNets") or []
-        problems.append(
-            f"自动布线未完成：成功 {routing.get('successNetsCount', 0)} 条 / "
-            f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
-        )
+    # 本轮只做原理图时（skipPcb），PCB 三项判据整体不参与判定
+    if design.get("skipPcb") is not True:
+        pcb = result.get("pcb") or {}
+        pdrc = pcb.get("drc") or {}
+        if not pcb.get("imported"):
+            problems.append("原理图器件未导入 PCB")
+        if not pcb.get("zoomOk"):
+            problems.append("板框未被识别（zoomToBoardOutline 失败），布线无从谈起")
+        if pdrc.get("count", -1) != 0:
+            problems.append(f"PCB DRC 未清零：{pdrc.get('count')} 条 "
+                            f"{json.dumps(pdrc.get('byType') or {}, ensure_ascii=False)}")
+        routing = pcb.get("routing") or {}
+        if routing.get("successNetsCount", 0) < routing.get("totalNetsCount", 0):
+            failed = routing.get("failedNets") or []
+            problems.append(
+                f"自动布线未完成：成功 {routing.get('successNetsCount', 0)} 条 / "
+                f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
+            )
 
     # 网表核对：同一网络可能由多段导线拼成，要按网络聚合期望引脚
     nets = parse_netlist(result.get("netlist") or "")
@@ -255,12 +257,17 @@ def verify(design, result):
     for f in result.get("flags") or []:
         if not f.get("ok"):
             problems.append(f"电源符号放置失败：{f.get('ref')} / {f.get('net')} → {f.get('err')}")
+    for lb in result.get("labels") or []:
+        if not lb.get("ok"):
+            problems.append(f"网络标签放置失败：{lb.get('ref')} / {lb.get('net')} → {lb.get('err')}")
 
     artifacts = result.get("artifacts") or {}
-    for key, label in (("bom", "BOM"), ("pickplace", "坐标文件"), ("gerber", "Gerber")):
-        item = artifacts.get(key)
-        if not item or not item.get("b64"):
-            problems.append(f"{label} 未生成（{artifacts.get(key + 'Err', '无返回')}）")
+    # 只看原理图时（skipPcb）不做工艺文件判定
+    if design.get("skipPcb") is not True:
+        for key, label in (("bom", "BOM"), ("pickplace", "坐标文件"), ("gerber", "Gerber")):
+            item = artifacts.get(key)
+            if not item or not item.get("b64"):
+                problems.append(f"{label} 未生成（{artifacts.get(key + 'Err', '无返回')}）")
 
     return problems, warnings
 
@@ -531,6 +538,8 @@ def main():
 
     drc = result.get("drc") or {}
     pcb = result.get("pcb") or {}
+    if design.get("skipPcb") is True:
+        pcb = {}
     pdrc = pcb.get("drc") or {}
     routing = pcb.get("routing") or {}
     print(f"DRC     : 原理图 {drc.get('count')} 条 / PCB {pdrc.get('count')} 条")
@@ -543,8 +552,10 @@ def main():
           f" of {routing.get('totalNetsCount')} / 板框 {span}")
 
     flags = result.get("flags") or []
-    if flags:
-        print(f"电源符号: {len(flags)} 个（{sum(1 for f in flags if f.get('ok'))} 个成功）")
+    labels = result.get("labels") or []
+    if flags or labels:
+        print(f"电源符号: {len(flags)} 个（{sum(1 for f in flags if f.get('ok'))} 个成功） / "
+              f"网络标签: {len(labels)} 个（{sum(1 for f in labels if f.get('ok'))} 个成功）")
     router = result.get("router") or {}
     if router:
         st = router.get("stats") or {}
