@@ -91,19 +91,46 @@ for p in prompts:
     else:
         d = json.load(open(out, encoding="utf-8"))
         e = p["expect"]
-        nets = {w["net"] for w in d.get("wires", [])}
-        miss = [n for n in e["mustHaveNets"] if n not in nets]
-        comps = len(d.get("components", []))
-        if comps < e["minComponents"]:
+        comps = d.get("components", [])
+        wires = d.get("wires", [])
+        net_pins, pin_net = {}, {}
+        cross = []
+        for w in wires:
+            for pin in w.get("pins", []):
+                if pin in pin_net and pin_net[pin] != w["net"]:
+                    cross.append(pin)
+                pin_net[pin] = w["net"]
+                net_pins.setdefault(w["net"], set()).add(pin)
+        used = {pin.split(".")[0] for pin in pin_net}
+        isolated = [c["designator"] for c in comps if c["designator"] not in used]
+        missing = [x for x in e.get("mustInclude", []) if x not in {c["designator"] for c in comps}]
+        thin = [n for n, ps in net_pins.items() if len(ps) < 2]
+
+        # 只查结构与连通性：器件数、网络数、每个器件都接上、每个网至少两脚、没有引脚跨网。
+        # 网络名叫什么不查——契约允许模型自由取名，查名字等于用一个模型的口径去判另一个模型。
+        if len(comps) < e["minComponents"]:
             fail += 1
-            print(f"  [FAIL] {p['id']}: 器件 {comps} 少于预期 {e['minComponents']}")
-        elif miss:
+            print(f"  [FAIL] {p['id']}: 器件 {len(comps)} 少于预期 {e['minComponents']}")
+        elif len(net_pins) < e["minNets"]:
             fail += 1
-            print(f"  [FAIL] {p['id']}: 缺网络 {', '.join(miss)}")
+            print(f"  [FAIL] {p['id']}: 网络 {len(net_pins)} 少于预期 {e['minNets']}")
+        elif missing:
+            fail += 1
+            print(f"  [FAIL] {p['id']}: 缺器件 {', '.join(missing)}")
+        elif isolated:
+            fail += 1
+            print(f"  [FAIL] {p['id']}: 这些器件没接任何线 {', '.join(isolated)}")
+        elif cross:
+            fail += 1
+            print(f"  [FAIL] {p['id']}: 这些引脚跨了两个网络 {', '.join(sorted(set(cross)))}")
+        elif thin:
+            fail += 1
+            print(f"  [FAIL] {p['id']}: 这些网络不足两脚 {', '.join(thin)}")
         else:
-            print(f"  [PASS] {p['id']}: {comps} 器件 / {len(nets)} 网络 / 已通过契约校验")
-        rec["components"] = comps
-        rec["nets"] = sorted(nets)
+            print(f"  [PASS] {p['id']}: {len(comps)} 器件 / {len(net_pins)} 网络 / "
+                  f"全接、无跨网 / 已过契约校验")
+        rec["components"] = len(comps)
+        rec["nets"] = sorted(net_pins)
     records.append(rec)
 
 outcome = "ok" if fail == 0 and billing == 0 else ("billing" if fail == 0 else "fail")

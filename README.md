@@ -52,7 +52,7 @@
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
 | DRC 闭环收敛：定位 → 修复 → 重跑 → 止损 | 通（原理图，实测 1 轮归零） |
 | 需求单契约校验（毫秒级，错误定位到字段） | 通（案例 E） |
-| 自然语言 → 需求单 | 适配层已就绪，**模型调用未实测**（本机无密钥，见「模型接入」） |
+| 自然语言 → 需求单 | **通**（DeepSeek-V4.1-Flash，三条需求实测通过） |
 | 原地改版（同一工程内改） | **做不到**，见落盘限制 |
 | ERC 单列检查 | 未开始 |
 
@@ -188,7 +188,7 @@ design.json →  design_check.py（契约校验，毫秒级）  →  gen.py  →
 |---|---|---|
 | 需求单契约（限制模型的输出空间） | **已实测** | `cases/e-nl`：3 份合法需求单全放行，1 份故意写坏的报出 7 处具体错误 |
 | 接口可达 + 密钥有效 + 模型名匹配 | **已实测**（DeepSeek） | `GET /v1/models` → HTTP 200，返回 `deepseek-flash`(DeepSeek-V4.1-Flash) 与 `deepseek-v4-pro`；见 `docs/research-notes/2026-12-05-model-probe.md` |
-| 翻译调用 | **未完成** | `POST /v1/chat/completions` → HTTP 402 余额不足（request_id 已记录）；请求已到达厂商，非代码问题 |
+| 翻译调用 | **已实测通过**（DeepSeek-V4.1-Flash / `deepseek-flash`） | 三条自然语言需求全部翻译并通过契约校验；再经 `gen.py` 端到端生成两块板均 PASS（5 器件 4 网络布线 4/4、4 器件 4 网络 DRC 0） |
 
 补一次可复现运行记录：
 
@@ -199,6 +199,7 @@ cd cases/e-nl && bash run.sh
 ```
 
 产物 `cases/e-nl/out/model-run.json` 会记录模型名、每条需求原文、翻译结果与校验结论。
+已实测记录见 [`docs/research-notes/2026-12-05-model-probe.md`](docs/research-notes/2026-12-05-model-probe.md)。
 余额不足时该文件记为 `outcome: "billing"` 并在终端标 `[SKIP]` —— **既不冒充通过，也不算作失败**，
 充值后重跑同一命令会自动变成 `ok`。
 

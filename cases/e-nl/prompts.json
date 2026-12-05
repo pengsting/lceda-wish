@@ -1,12 +1,13 @@
 {
-  "note": "自然语言入口的测试样例。三条都来自真实会说的话，不是刻意简化的指令。",
+  "note": "自然语言入口的测试样例。断言只查结构与连通性，不查网络名——契约里网络名本来就让模型自由取。",
   "prompts": [
     {
       "id": "led",
       "text": "画一块 LED 指示灯板：3.3V 供电，一个限流电阻带一颗红色 0603 LED",
       "expect": {
         "minComponents": 2,
-        "mustHaveNets": ["LED_A", "LED_K"]
+        "minNets": 2,
+        "mustInclude": ["R1", "D1"]
       }
     },
     {
@@ -14,7 +15,8 @@
       "text": "画一块 5V 转 3.3V 的电源板，LDO 用 ME6211，输入输出各加一个滤波电容，再挂个电源指示灯",
       "expect": {
         "minComponents": 5,
-        "mustHaveNets": ["VBUS", "+3V3", "GND"]
+        "minNets": 3,
+        "mustInclude": []
       }
     },
     {
@@ -22,7 +24,8 @@
       "text": "在刚才那块 LED 板子上再并一路一模一样的指示电路，原来的那一路不要动",
       "expect": {
         "minComponents": 4,
-        "mustHaveNets": ["LED_A", "LED_K", "LED_A2", "LED_K2"]
+        "minNets": 3,
+        "mustInclude": []
       }
     }
   ]
