@@ -1,0 +1,12 @@
+{
+  "title": "led-indicator",
+  "description": "lceda-wish 案例 A：电阻 + LED 闭环回路，用于验证生成链路与 DRC 归零",
+  "components": [
+    { "designator": "R1", "lcsc": "C25804", "x": 300, "y": 200 },
+    { "designator": "D1", "lcsc": "C2286", "x": 300, "y": 300 }
+  ],
+  "wires": [
+    { "pins": ["R1.1", "D1.2"], "net": "LED_K" },
+    { "pins": ["R1.2", "D1.1"], "net": "LED_A" }
+  ]
+}

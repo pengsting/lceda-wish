@@ -1,0 +1,266 @@
+var DESIGN = __DESIGN_JSON__;
+
+var out = {
+  projectUuid: null,
+  projectName: null,
+  boardName: null,
+  schematicName: null,
+  pageName: null,
+  components: [],
+  wires: [],
+  netlist: '',
+  drc: { count: 0, byType: {}, items: [] }
+};
+
+function fail(step, detail) {
+  throw new Error('[' + step + '] ' + detail);
+}
+
+function pickPage(schematics, pages, boardName) {
+  var sch = null;
+  for (var i = 0; i < schematics.length; i++) {
+    if (schematics[i].parentBoardName === boardName) { sch = schematics[i]; break; }
+  }
+  if (!sch) return null;
+  var page = null;
+  for (var j = 0; j < pages.length; j++) {
+    if (pages[j].parentSchematicUuid === sch.uuid) { page = pages[j]; break; }
+  }
+  if (!page) return null;
+  return { schematic: sch, page: page };
+}
+
+function pathBetween(a, b) {
+  if (a.x === b.x) return [a.x, a.y, b.x, b.y];
+  if (a.y === b.y) return [a.x, a.y, b.x, b.y];
+  return [a.x, a.y, b.x, a.y, b.x, b.y];
+}
+
+async function dedupeSchematicNames(schs, pgs, boardName) {
+  var onBoard = [];
+  for (var i = 0; i < schs.length; i++) {
+    if (schs[i].parentBoardName === boardName) onBoard.push(schs[i]);
+  }
+  var seen = {};
+  var renamed = [];
+  for (var j = 0; j < onBoard.length; j++) {
+    var nm = onBoard[j].name || '';
+    if (!seen[nm]) { seen[nm] = true; continue; }
+    var newName = nm + '_dup' + (j + 1);
+    var pg = null;
+    for (var k = 0; k < pgs.length; k++) {
+      if (pgs[k].parentSchematicUuid === onBoard[j].uuid) { pg = pgs[k]; break; }
+    }
+    if (!pg) continue;
+    var tid = await eda.dmt_EditorControl.openDocument(pg.uuid);
+    if (!tid) continue;
+    await eda.dmt_EditorControl.waitForDocumentReady(tid);
+    var ok = await eda.dmt_Schematic.modifySchematicName(onBoard[j].uuid, newName);
+    renamed.push({ from: nm, to: newName, uuid: onBoard[j].uuid, ok: ok });
+  }
+  if (renamed.length) {
+    await new Promise(function (resolve) {
+      eda.sys_Timer.setTimeoutTimer('dedupe-wait-' + Math.random(), 1500, resolve);
+    });
+    await eda.dmt_Project.waitForReady();
+  }
+  return renamed;
+}
+
+var stamp = Date.now();
+var projName = 'gen-' + stamp;
+out.projectName = DESIGN.title || ('生成工程_' + stamp);
+
+var projUuid = await eda.dmt_Project.createProject(
+  out.projectName, projName, undefined, undefined, DESIGN.description || ''
+);
+if (!projUuid) fail('createProject', '返回 undefined');
+out.projectUuid = projUuid;
+
+var opened = await eda.dmt_Project.openProject(projUuid);
+if (!opened) fail('openProject', '返回 false');
+await eda.dmt_Project.waitForReady();
+
+var cur = await eda.dmt_Project.getCurrentProjectInfo();
+if (!cur || cur.uuid !== projUuid) {
+  fail('openProject', '当前工程不是新建工程，实际为 ' + JSON.stringify(cur && cur.uuid));
+}
+
+function firstBoardName(schs) {
+  for (var i = 0; i < schs.length; i++) {
+    if (schs[i].parentBoardName) return schs[i].parentBoardName;
+  }
+  return null;
+}
+
+function delayMs(ms, tag) {
+  return new Promise(function (resolve) {
+    eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, resolve);
+  });
+}
+
+var schematics = [];
+var pages = [];
+var targetBoard = null;
+var located = null;
+var renamedAll = [];
+var locateTries = [];
+
+for (var attempt = 0; attempt < 5; attempt++) {
+  schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
+  pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+
+  if (!targetBoard) {
+    targetBoard = firstBoardName(schematics);
+    if (!targetBoard) {
+      var createdBoard = await eda.dmt_Board.createBoard();
+      if (!createdBoard) fail('createBoard', '返回 undefined');
+      await eda.dmt_Project.waitForReady();
+      await delayMs(900, 'board-wait');
+      continue;
+    }
+  }
+
+  var rn = await dedupeSchematicNames(schematics, pages, targetBoard);
+  if (rn.length) {
+    renamedAll = renamedAll.concat(rn);
+    continue;
+  }
+
+  located = pickPage(schematics, pages, targetBoard);
+  if (located) break;
+
+  locateTries.push('第' + (attempt + 1) + '次读到图页 ' + pages.length + ' 个');
+  await delayMs(900, 'locate-retry');
+}
+
+if (!targetBoard) fail('locate', '工程内没有可用的板子；' + locateTries.join(' | '));
+out.boardName = targetBoard;
+out.renamed = renamedAll;
+
+var schSummary = [];
+var nameCount = {};
+var seenUuid = {};
+for (var s = 0; s < schematics.length; s++) {
+  var su = schematics[s].uuid;
+  if (su && seenUuid[su]) continue;
+  if (su) seenUuid[su] = true;
+  schSummary.push((schematics[s].name || '?') + '@' +
+    (schematics[s].parentBoardName || 'none') + '#' + (su ? su.slice(0, 8) : '-'));
+  if (schematics[s].parentBoardName === targetBoard) {
+    var key = schematics[s].name || '?';
+    nameCount[key] = (nameCount[key] || 0) + 1;
+  }
+}
+
+if (!located) {
+  var pageSummary = [];
+  for (var pp = 0; pp < pages.length; pp++) {
+    pageSummary.push((pages[pp].name || '?') + '@' + (pages[pp].parentSchematicUuid || 'none'));
+  }
+  fail('locate', '重试 5 次仍未定位到板属图页；' + locateTries.join(' | ') +
+    '；原理图 ' + schSummary.join(', ') + '；图页 ' + pageSummary.join(', '));
+}
+if (nameCount[located.schematic.name] > 1) {
+  fail('locate', '原理图名称仍重复 ' + located.schematic.name + ' 共 ' +
+    nameCount[located.schematic.name] + ' 个；改名记录 ' + JSON.stringify(renamedAll) +
+    '；现有 ' + schSummary.join(', '));
+}
+
+var ID = {
+  projectId: projUuid,
+  schematicName: located.schematic.name,
+  pageName: located.page.name
+};
+out.schematicName = ID.schematicName;
+out.pageName = ID.pageName;
+
+var pinMap = {};
+for (var k = 0; k < DESIGN.components.length; k++) {
+  var c = DESIGN.components[k];
+  var dev = await eda.lib_Device.getByLcscIds(c.lcsc);
+  if (!dev) fail('getByLcscIds', c.lcsc + ' 查不到器件，请确认立创编号');
+
+  var placed = await eda.sch_SourcePrimitiveComponent.add({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    libraryUuid: dev.libraryUuid,
+    name: dev.name,
+    x: c.x,
+    y: c.y,
+    designator: c.designator
+  });
+  if (!placed || !placed.ok) {
+    fail('place ' + c.designator,
+      JSON.stringify(placed && placed.error) +
+      ' | 工程内原理图: ' + schSummary.join(', ') +
+      ' | 本次使用: ' + ID.schematicName);
+  }
+  var pid = placed.value.primitiveId;
+  out.components.push({
+    designator: c.designator,
+    lcsc: c.lcsc,
+    name: dev.name,
+    primitiveId: pid
+  });
+
+  var geo = await eda.sch_SourcePin.getGeometry({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    primitiveId: pid
+  });
+  if (!geo || !geo.ok) {
+    fail('getGeometry ' + c.designator, JSON.stringify(geo && geo.error));
+  }
+  var pins = geo.value || [];
+  for (var m = 0; m < pins.length; m++) {
+    pinMap[c.designator + '.' + pins[m].pinNumber] = {
+      x: pins[m].x,
+      y: pins[m].y,
+      name: pins[m].pinName
+    };
+  }
+}
+
+for (var n = 0; n < DESIGN.wires.length; n++) {
+  var w = DESIGN.wires[n];
+  var pa = pinMap[w.pins[0]];
+  var pb = pinMap[w.pins[1]];
+  if (!pa) fail('wire ' + w.net, '找不到引脚 ' + w.pins[0]);
+  if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
+
+  var line = pathBetween(pa, pb);
+  var res = await eda.sch_SourcePrimitiveWire.add({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    line: line,
+    net: w.net
+  });
+  if (!res || !res.ok) {
+    fail('wire ' + w.net, JSON.stringify(res && res.error));
+  }
+  out.wires.push({ net: w.net, primitiveId: res.value.primitiveId, line: line });
+}
+
+var tabId = await eda.dmt_EditorControl.openDocument(located.page.uuid);
+if (!tabId) fail('openDocument', '返回 undefined');
+await eda.dmt_EditorControl.waitForDocumentReady(tabId);
+await eda.sch_Document.waitForAllDocsConsistent();
+
+var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+if (!nf) fail('getNetlistFile', '返回 undefined，文档可能未激活');
+out.netlist = String((await nf.text()) || '');
+
+var errs = await eda.sch_Drc.check(true, false, true);
+var arr = Array.isArray(errs) ? errs : [];
+out.drc.count = arr.length;
+for (var q = 0; q < arr.length; q++) {
+  var t = arr[q].type || 'unknown';
+  out.drc.byType[t] = (out.drc.byType[t] || 0) + 1;
+}
+out.drc.items = arr.slice(0, 20);
+
+return JSON.stringify(out);
