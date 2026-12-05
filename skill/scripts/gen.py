@@ -171,6 +171,21 @@ def verify(design, result):
     for it, key in accepted:
         warnings.append(f"已声明接受：{key}")
 
+    # 按规则整类声明时必须报条数：主控板有几十个未用 I/O，逐脚声明不现实，
+    # 但「整类放行」不可无声——条数写进报告，评审能核对是 30 条还是 300 条。
+    by_rule = {}
+    for it, key in accepted:
+        if ":" in key:
+            continue
+        rule = key.rstrip(":*")
+        slot = by_rule.setdefault(rule, {"groups": 0, "pins": 0})
+        slot["groups"] += 1
+        slot["pins"] += len(it.get("primitives") or [])
+    for rule, c in sorted(by_rule.items()):
+        warnings.append(
+            f"整类声明：{rule} × {c['groups']} 组 / 共 {c['pins']} 个引脚"
+            "（理由见需求单 allowWarningsNote）")
+
     pcb = result.get("pcb") or {}
     pdrc = pcb.get("drc") or {}
     if not pcb.get("imported"):

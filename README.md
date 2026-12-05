@@ -47,6 +47,7 @@
 |---|---|
 | 需求单 → 原理图 + 网表 + DRC 0 错误 | 通（警告需显式声明） |
 | 多器件多网络 + 导线绕点 | 通（案例 D：LDO + 双电容 + 指示灯，4 网络） |
+| 主控级器件（64 脚 MCU）最小系统 | 通（案例 F：STM32F103RCT6，6 器件 3 网络，71 秒，PCB DRC 0） |
 | 器件导入 PCB、画板框、自动布线、PCB DRC 归零 | 通（2/2、4/4 布通，0 条报错） |
 | 导出 BOM / 坐标 / Gerber | 通 |
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
@@ -88,7 +89,8 @@ lceda-wish/
 │   ├── b-revise/          基线之上追加第二路，锁定部分零改动
 │   ├── c-converge/        带悬空导线，收敛到 DRC 归零
 │   ├── d-power/           5V 转 3.3V 电源板，多器件多网络绕线
-│   └── e-nl/              自然语言入口契约（不依赖模型即可判定）
+│   ├── e-nl/              自然语言入口契约（不依赖模型即可判定）
+│   └── f-mcu/             STM32F103RCT6 最小系统（主控级器件）
 └── demo/                  演示脚本
 ```
 
@@ -145,6 +147,7 @@ cd cases/b-revise   && bash run.sh   # 增量改版：锁定部分零改动
 cd cases/c-converge && bash run.sh   # 闭环收敛：1 条报错 -> 0 条
 cd cases/d-power    && bash run.sh   # 电源板：5 器件 4 网络，含绕线与警告声明
 cd cases/e-nl       && bash run.sh   # 自然语言入口契约：合法放行、非法拦截
+cd cases/f-mcu      && bash run.sh   # 64 脚 MCU 最小系统：主控级器件能否画
 
 # 反向验证（三条底线，都必须是 FAIL）
 cd cases/c-converge && bash run.sh --max-rounds 0   # 不做修复，不许报通过
