@@ -125,6 +125,23 @@ for (var k = 0; k < DESIGN.components.length; k++) {
   }
 }
 
+function pathOf(pa, pb, via) {
+  // via 是需求单里显式给的折点，用来绕开中途的其他引脚
+  var pts = [{ x: pa.x, y: pa.y }];
+  for (var i = 0; i < (via || []).length; i++) pts.push({ x: via[i][0], y: via[i][1] });
+  pts.push({ x: pb.x, y: pb.y });
+
+  var line = [pts[0].x, pts[0].y];
+  for (var k = 1; k < pts.length; k++) {
+    var a = pts[k - 1], b = pts[k];
+    if (a.x !== b.x && a.y !== b.y) {
+      fail('wire', '第 ' + k + ' 段不是水平或垂直：(' + a.x + ',' + a.y + ') -> (' + b.x + ',' + b.y + ')');
+    }
+    line.push(b.x, b.y);
+  }
+  return line;
+}
+
 for (var n = 0; n < DESIGN.wires.length; n++) {
   var w = DESIGN.wires[n];
   var pa = pinMap[w.pins[0]];
@@ -133,8 +150,13 @@ for (var n = 0; n < DESIGN.wires.length; n++) {
   if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
 
   var line;
-  if (pa.x === pb.x || pa.y === pb.y) line = [pa.x, pa.y, pb.x, pb.y];
-  else line = [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+  if (w.via && w.via.length) {
+    line = pathOf(pa, pb, w.via);
+  } else if (pa.x === pb.x || pa.y === pb.y) {
+    line = [pa.x, pa.y, pb.x, pb.y];
+  } else {
+    line = [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+  }
 
   var wr = await eda.sch_SourcePrimitiveWire.add({
     projectId: ID.projectId,
@@ -182,7 +204,7 @@ for (var q = 0; q < sArr.length; q++) {
   var tname = sArr[q].type || 'unknown';
   out.drc.byType[tname] = (out.drc.byType[tname] || 0) + 1;
 }
-out.drc.items = sArr.slice(0, 20);
+out.drc.items = sArr.slice(0, 50);
 
 var pcbTab = await eda.dmt_EditorControl.openDocument(board.pcb.uuid);
 if (!pcbTab) fail('openPcb', '打开 PCB 失败');

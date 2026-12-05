@@ -121,17 +121,62 @@ def parse_netlist(text):
     return nets
 
 
+def _item_keys(item):
+    """给一条 DRC 结果生成若干可匹配的键，供白名单声明使用。"""
+    rule = item.get("rule") or item.get("name") or "UNKNOWN"
+    keys = [rule, f"{rule}:*"]
+    for p in item.get("primitives") or []:
+        name = p.get("name")
+        des = p.get("designator")
+        if des:
+            keys.append(f"{rule}:{des}")
+            if name:
+                keys.append(f"{rule}:{des}.{name}")
+        if name:
+            keys.append(f"{rule}:{name}")
+            base = name.split("(")[0].strip()
+            if base and base != name:
+                keys.append(f"{rule}:{base}")
+        if p.get("primitiveId"):
+            keys.append(f"{rule}:{p['primitiveId']}")
+    return keys
+
+
+def split_drc(items, allow):
+    """DRC 分成「必须修的错误」和「已声明的可接受警告」。"""
+    errors, undeclared, accepted = [], [], []
+    allow = set(allow or [])
+    for it in items or []:
+        kind = (it.get("type") or "").lower()
+        if kind in ("error", "fatalerror", "fatal"):
+            errors.append(it)
+            continue
+        hit = next((k for k in _item_keys(it) if k in allow), None)
+        if hit:
+            accepted.append((it, hit))
+        else:
+            undeclared.append(it)
+    return errors, undeclared, accepted
+
+
 def verify(design, result):
     """返回 (problems, warnings)。problems 决定 PASS/FAIL；warnings 只如实提示。"""
     problems = []
     warnings = []
 
     drc = result.get("drc") or {}
-    if drc.get("count", -1) != 0:
-        by_type = drc.get("byType") or {}
+    items = drc.get("items") or []
+    errors, undeclared, accepted = split_drc(items, design.get("allowWarnings"))
+    if errors:
+        problems.append(f"原理图 DRC 有 {len(errors)} 条错误（type=error/fatal）")
+    if undeclared:
+        brief = ", ".join(sorted({(i.get("rule") or "?") for i in undeclared}))
         problems.append(
-            f"原理图 DRC 未清零：{drc.get('count')} 条 {json.dumps(by_type, ensure_ascii=False)}"
+            f"原理图 DRC 有 {len(undeclared)} 条未声明警告（{brief}）；"
+            "如属设计本意，需在需求单 allowWarnings 里显式声明"
         )
+    for it, key in accepted:
+        warnings.append(f"已声明接受：{key}")
 
     pcb = result.get("pcb") or {}
     pdrc = pcb.get("drc") or {}
@@ -150,13 +195,17 @@ def verify(design, result):
             f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
         )
 
+    # 网表核对：同一网络可能由多段导线拼成，要按网络聚合期望引脚
     nets = parse_netlist(result.get("netlist") or "")
+    expected_nets = {}
     for w in design.get("wires", []):
-        name = w["net"]
+        expected_nets.setdefault(w["net"], set()).update(
+            tuple(p.split(".", 1)) for p in w["pins"]
+        )
+    for name, expected in expected_nets.items():
         if name not in nets:
             problems.append(f"网表缺少网络 {name}")
             continue
-        expected = {tuple(p.split(".", 1)) for p in w["pins"]}
         actual = set(nets[name])
         if expected != actual:
             missing = expected - actual

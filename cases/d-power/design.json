@@ -1,0 +1,30 @@
+{
+  "title": "5v-to-3v3-ldo",
+  "description": "lceda-wish 案例 D：5V 输入经 ME6211 转 3.3V，含输入输出滤波与电源指示，验证多器件多网络与绕线能力",
+  "board": { "marginX": 15, "marginY": 15 },
+  "allowWarnings": [
+    "CHECKFLOATPIN:U1.4",
+    "ATTRMATCHCODE:C1"
+  ],
+  "allowWarningsNote": {
+    "CHECKFLOATPIN:U1.4": "ME6211 的 4 脚是 NC（无内部连接），按数据手册本就不接，悬空是设计本意",
+    "ATTRMATCHCODE:C1": "立创库里 C14663 的符号属性与器件属性码不一致，属库数据问题，不影响电气"
+  },
+  "components": [
+    { "designator": "U1", "lcsc": "C82942", "x": 300, "y": 200 },
+    { "designator": "C1", "lcsc": "C14663", "x": 300, "y": 340 },
+    { "designator": "C2", "lcsc": "C15850", "x": 450, "y": 340 },
+    { "designator": "R1", "lcsc": "C25804", "x": 450, "y": 420 },
+    { "designator": "D1", "lcsc": "C2286", "x": 450, "y": 500 }
+  ],
+  "wires": [
+    { "pins": ["C1.1", "U1.1"], "net": "VBUS" },
+    { "pins": ["U1.3", "U1.1"], "net": "VBUS", "via": [[230, 190], [230, 210]] },
+    { "pins": ["C1.2", "U1.2"], "net": "GND", "via": [[320, 360], [240, 360], [240, 200]] },
+    { "pins": ["C2.2", "U1.2"], "net": "GND", "via": [[470, 380], [225, 380], [225, 200]] },
+    { "pins": ["U1.5", "C2.1"], "net": "+3V3" },
+    { "pins": ["C2.1", "R1.1"], "net": "+3V3" },
+    { "pins": ["R1.2", "D1.1"], "net": "LED_A" },
+    { "pins": ["D1.2", "C2.2"], "net": "GND", "via": [[430, 540], [500, 540], [500, 400], [470, 400]] }
+  ]
+}

@@ -45,7 +45,8 @@
 
 | 能力 | 状态 |
 |---|---|
-| 需求单 → 原理图 + 网表 + DRC 0 报错 | 通 |
+| 需求单 → 原理图 + 网表 + DRC 0 错误 | 通（警告需显式声明） |
+| 多器件多网络 + 导线绕点 | 通（案例 D：LDO + 双电容 + 指示灯，4 网络） |
 | 器件导入 PCB、画板框、自动布线、PCB DRC 归零 | 通（2/2、4/4 布通，0 条报错） |
 | 导出 BOM / 坐标 / Gerber | 通 |
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
@@ -80,7 +81,8 @@ lceda-wish/
 ├── cases/
 │   ├── a-coldstart/       从零生成一路 LED 指示电路
 │   ├── b-revise/          基线之上追加第二路，锁定部分零改动
-│   └── c-converge/        带悬空导线，收敛到 DRC 归零
+│   ├── c-converge/        带悬空导线，收敛到 DRC 归零
+│   └── d-power/           5V 转 3.3V 电源板，多器件多网络绕线
 └── demo/                  演示脚本
 ```
 
@@ -108,13 +110,14 @@ lceda-pro doctor
 每个案例都是「固定输入 → 脚本执行 → 断言校验」，**不需要大模型 API Key** 即可复现。
 
 ```bash
-# 一次跑完三个案例，最后打印汇总
+# 一次跑完四个案例，最后打印汇总
 bash demo/run-all.sh
 
 # 也可以单独跑
 cd cases/a-coldstart && bash run.sh   # 从零生成：原理图 + PCB + 制造文件
 cd cases/b-revise   && bash run.sh   # 增量改版：锁定部分零改动
 cd cases/c-converge && bash run.sh   # 闭环收敛：1 条报错 -> 0 条
+cd cases/d-power    && bash run.sh   # 电源板：5 器件 4 网络，含绕线与警告声明
 
 # 反向验证（两条底线，都必须是 FAIL）
 cd cases/c-converge && bash run.sh --max-rounds 0   # 不做修复，不许报通过
