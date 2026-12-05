@@ -56,11 +56,24 @@ if [ -z "${OPENAI_API_KEY:-}" ]; then
   echo "         或只生成提示词交给任意 Agent：加 --print-prompt"
 else
   MODEL="${OPENAI_MODEL:-gpt-4o-mini}"
-  $PY - "$MODEL" <<'PY'
+  echo "  模型: $MODEL   接口: ${OPENAI_BASE_URL:-默认}"
+
+  # 3a. 先探测：验证 endpoint 可达、密钥有效、模型名存在。不消耗 token。
+  if $PY "$NL" --probe --model "$MODEL" -o out/design.json > out/probe.log 2>&1; then
+    ok "接口可达，密钥有效（模型清单见 out/model-probe.json）"
+    PROBED=1
+  else
+    bad "接口不可达或密钥无效：$(tail -1 out/probe.log)"
+    PROBED=0
+  fi
+
+  # 3b. 真翻译。余额不足（402）与代码故障要分开报，不能混成一个 FAIL。
+  if [ "$PROBED" -eq 1 ]; then
+    $PY - "$MODEL" <<'PY'
 import json, os, subprocess, sys
 model = sys.argv[1]
 prompts = json.load(open("prompts.json", encoding="utf-8"))["prompts"]
-records, fail = [], 0
+records, fail, billing = [], 0, 0
 for p in prompts:
     out = os.path.join("out", f"design.{p['id']}.json")
     r = subprocess.run([sys.executable, "../../skill/scripts/nl2design.py",
@@ -69,8 +82,12 @@ for p in prompts:
     rec = {"id": p["id"], "prompt": p["text"], "ok": r.returncode == 0,
            "stderr": (r.stderr or "")[-600:]}
     if r.returncode != 0:
-        fail += 1
-        print(f"  [FAIL] {p['id']}: 翻译未通过")
+        if "402" in (r.stderr or ""):
+            billing += 1
+            print(f"  [SKIP] {p['id']}: 账户余额不足（402），接口与密钥已实测，翻译未执行")
+        else:
+            fail += 1
+            print(f"  [FAIL] {p['id']}: 翻译未通过")
     else:
         d = json.load(open(out, encoding="utf-8"))
         e = p["expect"]
@@ -88,13 +105,26 @@ for p in prompts:
         rec["components"] = comps
         rec["nets"] = sorted(nets)
     records.append(rec)
-json.dump({"model": model, "records": records},
+
+outcome = "ok" if fail == 0 and billing == 0 else ("billing" if fail == 0 else "fail")
+json.dump({"model": model, "outcome": outcome, "records": records},
           open(os.path.join("out", "model-run.json"), "w", encoding="utf-8"),
           ensure_ascii=False, indent=2)
-print(f"  模型 {model} 的运行记录已写入 out/model-run.json")
-sys.exit(1 if fail else 0)
+print(f"  运行记录: out/model-run.json（模型 {model}，结论 {outcome}）")
+if fail:
+    sys.exit(1)
+sys.exit(0 if billing == 0 else 2)
 PY
-  if [ $? -eq 0 ]; then ok "三条需求翻译并通过校验，模型 $MODEL"; else bad "存在翻译失败，详见 out/model-run.json"; fi
+    RC=$?
+    if [ "$RC" -eq 0 ]; then
+      ok "三条需求翻译并通过校验，模型 $MODEL"
+    elif [ "$RC" -eq 2 ]; then
+      echo "  [SKIP] 接口与密钥已实测通过；账户余额不足，翻译未执行（不算失败，也不算通过）"
+      echo "         充值后可重跑本案例，结论会自动变成 PASS"
+    else
+      bad "存在翻译失败，详见 out/model-run.json"
+    fi
+  fi
 fi
 
 hr

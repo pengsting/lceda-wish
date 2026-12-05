@@ -187,7 +187,8 @@ design.json →  design_check.py（契约校验，毫秒级）  →  gen.py  →
 | 层 | 状态 | 证据 |
 |---|---|---|
 | 需求单契约（限制模型的输出空间） | **已实测** | `cases/e-nl`：3 份合法需求单全放行，1 份故意写坏的报出 7 处具体错误 |
-| 模型翻译调用 | **未实测** | 本机无任何厂商密钥；接口调用代码未经真实请求验证 |
+| 接口可达 + 密钥有效 + 模型名匹配 | **已实测**（DeepSeek） | `GET /v1/models` → HTTP 200，返回 `deepseek-flash`(DeepSeek-V4.1-Flash) 与 `deepseek-v4-pro`；见 `docs/research-notes/2026-12-05-model-probe.md` |
+| 翻译调用 | **未完成** | `POST /v1/chat/completions` → HTTP 402 余额不足（request_id 已记录）；请求已到达厂商，非代码问题 |
 
 补一次可复现运行记录：
 
@@ -197,8 +198,9 @@ set OPENAI_MODEL=<厂商模型名>
 cd cases/e-nl && bash run.sh
 ```
 
-产物 `cases/e-nl/out/model-run.json` 会记录模型名、每条需求原文、翻译结果与校验结论，
-可直接作为「至少验证一家厂商」的运行记录。
+产物 `cases/e-nl/out/model-run.json` 会记录模型名、每条需求原文、翻译结果与校验结论。
+余额不足时该文件记为 `outcome: "billing"` 并在终端标 `[SKIP]` —— **既不冒充通过，也不算作失败**，
+充值后重跑同一命令会自动变成 `ok`。
 
 **换模型不换契约。** 换厂商只需改 `--base-url` 与 `--model`；`design_check.py` 与 `gen.py`
 不感知模型存在，因此不同模型的输出好坏可被同一把尺子比较。

@@ -169,16 +169,68 @@ def translate(request, model, base_url, api_key, repairs=1):
     raise SystemExit("翻译失败")
 
 
+def probe_models(base_url, api_key, timeout=20):
+    """只查 /models：验证 endpoint 可达、密钥有效、能用哪些模型。不消耗 token。"""
+    url = base_url.rstrip("/") + "/models"
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", f"Bearer {api_key}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def main():
     ap = argparse.ArgumentParser(description="自然语言 -> 需求单 design.json")
-    ap.add_argument("--prompt", required=True, help="一句话需求，中文即可")
+    ap.add_argument("--prompt", help="一句话需求，中文即可（--probe 时可省略）")
     ap.add_argument("-o", "--out", default="design.json", help="输出文件")
     ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL))
     ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", DEFAULT_BASE))
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--print-prompt", action="store_true",
                     help="只输出提示词，不调模型（交给任意 Agent 翻译）")
+    ap.add_argument("--probe", action="store_true",
+                    help="只探测接口与可用模型，不生成需求单、不消耗 token")
     args = ap.parse_args()
+
+    if args.probe:
+        if not args.api_key:
+            print("--probe 需要 --api-key 或 OPENAI_API_KEY", file=sys.stderr)
+            return 2
+        try:
+            data = probe_models(args.base_url, args.api_key)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            print(f"接口返回 {exc.code}：{detail}", file=sys.stderr)
+            return 2
+        except urllib.error.URLError as exc:
+            print(f"连不上 {args.base_url}：{exc.reason}", file=sys.stderr)
+            return 2
+
+        models = data.get("data") or []
+        record = {
+            "base_url": args.base_url,
+            "status": "ok",
+            "models": [{"id": m.get("id"), "name": m.get("name"),
+                        "context_window": m.get("context_window")} for m in models],
+        }
+        print(f"接口    : {args.base_url}   可达")
+        print(f"可用模型: {len(models)}")
+        for m in record["models"]:
+            label = m.get("name") or ""
+            print(f"  {m['id']:<24} {label}")
+        chosen = next((m for m in record["models"] if m["id"] == args.model), None)
+        if chosen:
+            print(f"\n当前选定: {args.model}（{chosen.get('name') or ''}）")
+        else:
+            print(f"\n注意: 选定的 {args.model} 不在列表里，用 --model 换一个")
+        path = os.path.join(os.path.dirname(args.out) or ".", "model-probe.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+        print(f"记录已写入: {path}")
+        return 0
+
+    if not args.prompt:
+        print("缺少 --prompt", file=sys.stderr)
+        return 2
 
     if args.print_prompt or not args.api_key:
         prompt = build_prompt(args.prompt)
@@ -205,6 +257,16 @@ def main():
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:400]
         print(f"接口返回 {exc.code}：{detail}", file=sys.stderr)
+        if exc.code == 402:
+            print(
+                "→ 402 是账户余额不足，不是代码问题。充值后再跑，或用 --print-prompt 走"
+                "「任意 Agent 翻译」那条路。",
+                file=sys.stderr)
+        elif exc.code in (401, 403):
+            print("→ 密钥无效或无权限，检查 OPENAI_API_KEY 与 OPENAI_BASE_URL 是否配套。",
+                  file=sys.stderr)
+        elif exc.code == 404:
+            print("→ 模型名不对。先跑 --probe 看可用模型列表。", file=sys.stderr)
         return 2
     except urllib.error.URLError as exc:
         print(f"连不上 {args.base_url}：{exc.reason}", file=sys.stderr)
