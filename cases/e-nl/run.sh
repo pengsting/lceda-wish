@@ -10,6 +10,19 @@
 set -u
 cd "$(dirname "$0")"
 
+# 本地模型配置：demo/model.env（已 gitignore）。已存在的环境变量优先，不覆盖。
+load_env() {
+  [ -f "$1" ] || return 0
+  while IFS='=' read -r k v; do
+    [ -z "$k" ] && continue
+    case "$k" in \#*) continue ;; esac
+    v=${v%$'\r'}
+    eval "cur=\${$k-}"
+    [ -n "$cur" ] || export "$k=$v"
+  done < "$1"
+}
+load_env ../../demo/model.env
+
 PY=python
 CHECK=../../skill/scripts/design_check.py
 NL=../../skill/scripts/nl2design.py

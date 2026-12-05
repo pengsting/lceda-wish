@@ -190,11 +190,23 @@ design.json →  design_check.py（契约校验，毫秒级）  →  gen.py  →
 | 接口可达 + 密钥有效 + 模型名匹配 | **已实测**（DeepSeek） | `GET /v1/models` → HTTP 200，返回 `deepseek-flash`(DeepSeek-V4.1-Flash) 与 `deepseek-v4-pro`；见 `docs/research-notes/2026-12-05-model-probe.md` |
 | 翻译调用 | **已实测通过**（DeepSeek-V4.1-Flash / `deepseek-flash`） | 三条自然语言需求全部翻译并通过契约校验；再经 `gen.py` 端到端生成两块板均 PASS（5 器件 4 网络布线 4/4、4 器件 4 网络 DRC 0） |
 
-补一次可复现运行记录：
+补一次可复现运行记录（两种方式任选）：
+
+**方式一：本地配置文件（推荐，一次填好，之后跑案例自动读）**
+
+```bash
+copy demo\model.env.example demo\model.env
+```
+
+然后编辑 `demo/model.env`，填 `OPENAI_API_KEY=`。该文件已在 `.gitignore` 里；
+已存在的环境变量优先，配置文件的不会覆盖它。
+
+**方式二：临时环境变量**
 
 ```bash
 set OPENAI_API_KEY=sk-xxx
-set OPENAI_MODEL=<厂商模型名>
+set OPENAI_BASE_URL=https://api.deepseek.com/v1   # 换厂商只改这一行
+set OPENAI_MODEL=deepseek-flash                   # 接口 id，不是界面显示名
 cd cases/e-nl && bash run.sh
 ```
 

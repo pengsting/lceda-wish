@@ -30,3 +30,7 @@ Thumbs.db
 demo/*.mp4
 demo/raw/
 *.mp4
+
+# 本地模型配置（含密钥，务必不要提交）
+demo/model.env
+model.env
