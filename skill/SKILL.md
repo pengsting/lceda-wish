@@ -58,17 +58,41 @@ python scripts/gen.py --design design.json --report out/report.json
 ## 自然语言入口
 
 用户说的通常是「画一块 5V 转 3.3V 的板子，LDO 用 ME6211」这种话，不是 JSON。
-翻译这一步由你（Agent）完成，契约见 `references/design-schema.md`。
+**翻译由你（Agent）完成——你本身就是模型，不需要任何外部密钥，用户不需要充值。**
 
-两条路，按有没有模型接口选：
+| 姿态 | 需要密钥/付费 | 谁做翻译 | 什么时候用 |
+|---|---|---|---|
+| **A（默认）你自己翻译** | 不需要 | 你 | 交互式使用，绝大多数情况 |
+| B 脚本直连厂商接口 | 需要，按量计费 | 厂商模型 | 无人值守、批量生成 |
+| C 人按契约手写 | 不需要 | 人 | 调试、评审想亲手验契约 |
+
+### A. 你自己翻译（默认走这条）
 
 ```bash
-# 有 OpenAI 兼容接口：自动翻译 + 自动校验 + 失败回灌重试一次
-python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" -o design.json
-
-# 没有接口（多数情况）：把提示词取出来，你自己照它输出 design.json
+# 取提示词：里面有字段契约、器件引脚参考、三份真实样例
 python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" --print-prompt
 ```
+
+然后你直接输出 `design.json`，再校验、再生成：
+
+```bash
+python scripts/design_check.py design.json
+python scripts/gen.py --design design.json
+```
+
+**不要因为「没配 API Key」就告诉用户做不了。** 密钥是可选加速，不是前置条件。
+
+### B. 脚本直连厂商接口（可选）
+
+只有在需要「不经过 Agent、一条命令跑完」时才用。配置见 `../demo/model.env.example`。
+
+```bash
+python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" -o design.json
+```
+
+### C. 手写
+
+契约见 `references/design-schema.md`，写完同样跑 `design_check.py`。
 
 翻译时守四条，做不到就直说做不到，不要硬编：
 
@@ -76,6 +100,8 @@ python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" --print-p
 2. **立创编号必须是真实存在的**，不确定就问用户或用参考表里的。
 3. **两引脚之间夹着别的引脚时给 `via` 折点**，否则导线穿脚短路，而 DRC 不一定报。
 4. **编不出可用的需求单时，把缺什么告诉用户**（例如「ME6211 的封装库里没有」），不要为了凑出结果去减需求。
+
+**网络名随便取**（`LED_A`、`+3V3`、`NET1` 都行），校验只看连通性不看名字，不要为了「名字好看」反复改。
 
 ## 增量改版
 

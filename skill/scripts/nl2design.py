@@ -169,6 +169,11 @@ def translate(request, model, base_url, api_key, repairs=1):
     raise SystemExit("翻译失败")
 
 
+def ensure_parent(path):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+
+
 def probe_models(base_url, api_key, timeout=20):
     """只查 /models：验证 endpoint 可达、密钥有效、能用哪些模型。不消耗 token。"""
     url = base_url.rstrip("/") + "/models"
@@ -223,6 +228,7 @@ def main():
         else:
             print(f"\n注意: 选定的 {args.model} 不在列表里，用 --model 换一个")
         path = os.path.join(os.path.dirname(args.out) or ".", "model-probe.json")
+        ensure_parent(path)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(record, f, ensure_ascii=False, indent=2)
         print(f"记录已写入: {path}")
@@ -235,22 +241,28 @@ def main():
     if args.print_prompt or not args.api_key:
         prompt = build_prompt(args.prompt)
         path = os.path.splitext(args.out)[0] + ".prompt.txt"
+        ensure_parent(path)
         with open(path, "w", encoding="utf-8") as f:
             f.write(prompt)
         print(prompt)
         print(f"\n[提示词已写入 {path}]", file=sys.stderr)
-        if not args.api_key:
+
+        if args.print_prompt:
+            # 显式要提示词：这就是要的东西，退出码 0，不要吓到调用方
             print(
-                "\n未检测到 OPENAI_API_KEY，只生成了提示词，没有调用模型。\n"
-                "两条路：\n"
-                "  1) 把上面的提示词粘给任意 Agent，让它输出 design.json，再跑：\n"
-                f"       python design_check.py {args.out}\n"
-                "  2) 配好接口后重跑：\n"
-                "       set OPENAI_API_KEY=sk-xxx\n"
-                f"       python nl2design.py --prompt \"{args.prompt}\" -o {args.out}",
+                "下一步：由你自己（Agent）按上面提示词输出 "
+                f"{args.out}，再跑 python design_check.py {args.out}",
                 file=sys.stderr)
-            return 2
-        return 0
+            return 0
+
+        print(
+            "\n未配置 OPENAI_API_KEY，只生成了提示词，没有调用模型。\n"
+            "这不算失败——你本身就是模型，直接按提示词输出 design.json 即可：\n"
+            f"  python design_check.py {args.out}      # 校验\n"
+            f"  python gen.py --design {args.out}      # 生成\n"
+            "想改成脚本直连厂商接口，再配 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL。",
+            file=sys.stderr)
+        return 2
 
     try:
         design, warnings = translate(args.prompt, args.model, args.base_url, args.api_key)
@@ -272,6 +284,7 @@ def main():
         print(f"连不上 {args.base_url}：{exc.reason}", file=sys.stderr)
         return 2
 
+    ensure_parent(args.out)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(design, f, ensure_ascii=False, indent=2)
 

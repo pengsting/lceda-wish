@@ -60,13 +60,12 @@ else
 fi
 hr
 
-echo "[3/3] 自然语言翻译（需要 OPENAI_API_KEY，未配置则跳过）"
+echo "[3/3] 自然语言翻译（可选：不配密钥由 Agent 自己翻译，配了则脚本直连）"
 if [ -z "${OPENAI_API_KEY:-}" ]; then
-  echo "  [SKIP] 未配置 OPENAI_API_KEY，跳过真实调用"
-  echo "         契约部分已通过；模型部分用下面的命令补测："
-  echo "           set OPENAI_API_KEY=sk-xxx"
-  echo "           python $NL --prompt \"<prompts.json 里的 text>\" -o out/design.json"
-  echo "         或只生成提示词交给任意 Agent：加 --print-prompt"
+  echo "  [SKIP] 未配置 API 密钥，跳过脚本直连（这不是失败）"
+  echo "         默认姿态：由 Agent 自己翻译，不需要密钥也不需要充值。"
+  echo "           bash run.sh 前先跑：python $NL --prompt \"<prompts.json 里的 text>\" --print-prompt"
+  echo "         想改成脚本直连厂商接口，再配 demo/model.env（见 model.env.example）"
 else
   MODEL="${OPENAI_MODEL:-gpt-4o-mini}"
   echo "  模型: $MODEL   接口: ${OPENAI_BASE_URL:-默认}"
