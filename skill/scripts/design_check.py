@@ -1,0 +1,227 @@
+"""需求单（design.json）静态校验：不启动 EDA，先判定这份需求单能不能拿去生成。
+
+用法:
+    python design_check.py cases/d-power/design.json
+    python design_check.py design.json --json
+
+为什么要有它：自然语言入口里，翻译这一步由模型完成，模型会编出不存在的引脚、
+重复的位号、少一个坐标的器件。这些错误如果留到生成阶段才发现，要白等两三分钟
+并留下半成品工程。这个脚本把检查提前到毫秒级，并且错误信息是给模型看的
+（结构化的、指出具体位置），可以直接回灌给模型让它自己改。
+
+只依赖标准库。退出码 0 = 可生成，1 = 有错误。
+"""
+
+import argparse
+import json
+import re
+import sys
+
+PIN_REF = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_]+$")
+LCSC = re.compile(r"^C\d+$")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def validate(design):
+    """返回 (errors, warnings, summary)。errors 非空即不可生成。"""
+    errors, warnings = [], []
+
+    if not isinstance(design, dict):
+        return ["需求单顶层必须是 JSON 对象"], [], {}
+
+    title = design.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append("title 缺失或为空：工程名要用它，建议英文短横线命名，如 5v-to-3v3-ldo")
+    elif not re.match(r"^[A-Za-z0-9._-]+$", title.strip()):
+        warnings.append(
+            f"title「{title}」含中文或空格：能生成，但工程目录名会出现中文，跨机器复现时容易出问题"
+        )
+
+    comps = design.get("components")
+    if not isinstance(comps, list) or not comps:
+        errors.append("components 必须是至少含一个器件的数组")
+        comps = []
+
+    seen = {}
+    for i, c in enumerate(comps):
+        where = f"components[{i}]"
+        if not isinstance(c, dict):
+            errors.append(f"{where} 必须是对象")
+            continue
+        d = c.get("designator")
+        if not isinstance(d, str) or not d.strip():
+            errors.append(f"{where} 缺少 designator（位号，如 R1）")
+        elif d in seen:
+            errors.append(f"{where} 位号 {d} 与 components[{seen[d]}] 重复")
+        else:
+            seen[d] = i
+
+        lcsc = c.get("lcsc")
+        if not isinstance(lcsc, str) or not lcsc.strip():
+            errors.append(f"{where}（{d or '?'}）缺少 lcsc：必须给立创 C 编号")
+        elif not LCSC.match(lcsc.strip()):
+            errors.append(
+                f"{where}（{d}）lcsc「{lcsc}」不是立创编号：应为 C 加数字，如 C25804"
+            )
+
+        for axis in ("x", "y"):
+            if axis in c and not _num(c[axis]):
+                errors.append(f"{where}（{d}）{axis} 必须是数字")
+
+        if "rotation" in c and not _num(c["rotation"]):
+            errors.append(f"{where}（{d}）rotation 必须是数字（度）")
+
+    if comps and not any("x" in c for c in comps if isinstance(c, dict)):
+        warnings.append("没有器件给坐标：将按默认间距自动排开，可读性差，建议显式给 x/y")
+
+    wires = design.get("wires", [])
+    if not isinstance(wires, list):
+        errors.append("wires 必须是数组")
+        wires = []
+
+    net_pins, pins_used_by = {}, {}
+    for i, w in enumerate(wires):
+        where = f"wires[{i}]"
+        if not isinstance(w, dict):
+            errors.append(f"{where} 必须是对象")
+            continue
+        pins = w.get("pins")
+        if not isinstance(pins, list) or len(pins) != 2:
+            errors.append(f"{where} 的 pins 必须是正好两个元素的数组")
+            continue
+
+        refs = []
+        for p in pins:
+            if not isinstance(p, str) or not PIN_REF.match(p):
+                errors.append(f"{where} 的引脚「{p}」格式不对：应为 位号.引脚号，如 U1.1")
+                continue
+            ref, pin = p.split(".", 1)
+            if ref not in seen:
+                errors.append(f"{where} 引用了不存在的位号「{ref}」：已定义 {sorted(seen) or '无'}")
+                continue
+            if p in pins_used_by:
+                w2 = pins_used_by[p]
+                if w2 != w.get("net"):
+                    errors.append(
+                        f"引脚 {p} 同时出现在网络「{w2}」和「{w.get('net')}」：一个引脚只能属于一个网络"
+                    )
+                else:
+                    warnings.append(
+                        f"引脚 {p} 被多段导线并入同一网络「{w2}」（多段拼网时正常，仅提示）"
+                    )
+            pins_used_by[p] = w.get("net")
+            refs.append((ref, pin))
+
+        net = w.get("net")
+        if not isinstance(net, str) or not net.strip():
+            errors.append(f"{where} 缺少 net（网络名）：同名即同网，建议用 VBUS / GND / +3V3 这类含义名")
+        else:
+            for ref, pin in refs:
+                net_pins.setdefault(net, set()).add((ref, pin))
+
+        via = w.get("via")
+        if via is not None:
+            if not isinstance(via, list):
+                errors.append(f"{where} 的 via 必须是坐标数组，如 [[230,190],[230,210]]")
+            else:
+                for j, pt in enumerate(via):
+                    if not (isinstance(pt, list) and len(pt) == 2 and all(_num(v) for v in pt)):
+                        errors.append(f"{where} 的 via[{j}] 必须是 [x, y] 两个数字")
+
+    if comps and not wires:
+        errors.append("没有 wires：电路没有电气连接，生成出来是孤立器件，DRC 也不会报错")
+
+    unconnected = sorted(set(seen) - {r for pairs in net_pins.values() for r, _ in pairs})
+    if unconnected:
+        warnings.append(f"这些器件没有任何连接：{', '.join(unconnected)}（若有意悬空可忽略）")
+
+    board = design.get("board", {})
+    if not isinstance(board, dict):
+        errors.append("board 必须是对象")
+    else:
+        for k in ("marginX", "marginY"):
+            if k in board and not _num(board[k]):
+                errors.append(f"board.{k} 必须是数字（单位 mm）")
+        for k in ("marginX", "marginY"):
+            if k in board and _num(board[k]) and not (3 <= board[k] <= 100):
+                warnings.append(f"board.{k}={board[k]} mm 超出常见范围（3~100），板子会过大或过小")
+
+    allow = design.get("allowWarnings", [])
+    if allow and not isinstance(allow, list):
+        errors.append("allowWarnings 必须是字符串数组，如 [\"CHECKFLOATPIN:U1.4\"]")
+    note = design.get("allowWarningsNote", {})
+    if allow and isinstance(allow, list):
+        if not isinstance(note, dict):
+            errors.append("allowWarningsNote 必须是对象：规则码 -> 理由")
+        else:
+            missing = [a for a in allow if not (note or {}).get(a)]
+            if missing:
+                errors.append(
+                    "以下警告没有写理由（allowWarningsNote 里缺键）：" + ", ".join(map(str, missing))
+                )
+
+    if design.get("faults"):
+        warnings.append("design 里出现了 faults：那是收敛案例（converge）的字段，生成流程会忽略它")
+
+    summary = {
+        "title": title,
+        "components": len(comps),
+        "wires": len(wires),
+        "nets": {k: sorted(f"{r}.{p}" for r, p in v) for k, v in net_pins.items()},
+        "pins_used": len(pins_used_by),
+    }
+    return errors, warnings, summary
+
+
+def main():
+    ap = argparse.ArgumentParser(description="校验需求单 JSON 是否可生成")
+    ap.add_argument("design")
+    ap.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    args = ap.parse_args()
+
+    try:
+        with open(args.design, encoding="utf-8") as f:
+            design = json.load(f)
+    except FileNotFoundError:
+        print(f"文件不存在: {args.design}")
+        return 1
+    except json.JSONDecodeError as exc:
+        print(f"JSON 解析失败（第 {exc.lineno} 行第 {exc.colno} 列）: {exc.msg}")
+        return 1
+
+    errors, warnings, summary = validate(design)
+
+    if args.json:
+        print(json.dumps(
+            {"ok": not errors, "errors": errors, "warnings": warnings, "summary": summary},
+            ensure_ascii=False, indent=2))
+        return 0 if not errors else 1
+
+    print(f"需求单: {args.design}")
+    print(f"工程名: {summary.get('title')}")
+    print(f"器件  : {summary.get('components')}   网络: {len(summary.get('nets') or {})}"
+          f"   引脚使用: {summary.get('pins_used')}")
+    for net, pins in (summary.get("nets") or {}).items():
+        print(f"  {net:<10} {', '.join(pins)}")
+
+    if warnings:
+        print("\n提醒:")
+        for w in warnings:
+            print(f"  ! {w}")
+
+    if errors:
+        print("\n错误:")
+        for e in errors:
+            print(f"  - {e}")
+        print("\n判定: FAIL（不可生成）")
+        return 1
+
+    print("\n判定: PASS（可交给 gen.py 生成）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

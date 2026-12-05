@@ -25,7 +25,7 @@ python scripts/preflight.py
 
 ```json
 {
-  "title": "LED 指示电路",
+  "title": "led-indicator",
   "description": "一句话说明这块板是干什么的",
   "components": [
     { "designator": "R1", "lcsc": "C25804", "x": 300, "y": 200 },
@@ -38,6 +38,15 @@ python scripts/preflight.py
 }
 ```
 
+**写完先校验，再生成**（毫秒级，不启动 EDA）：
+
+```bash
+python scripts/design_check.py design.json
+```
+
+报错会指到具体字段（哪一位号重复、哪个引脚不存在、哪个 via 格式不对）。改完再往下走，
+不要把错的需求单丢给 `gen.py` —— 那会白等两三分钟并留一个半成品工程。
+
 2. 执行生成：
 
 ```bash
@@ -45,6 +54,28 @@ python scripts/gen.py --design design.json --report out/report.json
 ```
 
 3. 看最后一行判定。`PASS` 才算成功；`FAIL` 会列出具体问题（哪条网络缺引脚、DRC 剩几条）。
+
+## 自然语言入口
+
+用户说的通常是「画一块 5V 转 3.3V 的板子，LDO 用 ME6211」这种话，不是 JSON。
+翻译这一步由你（Agent）完成，契约见 `references/design-schema.md`。
+
+两条路，按有没有模型接口选：
+
+```bash
+# 有 OpenAI 兼容接口：自动翻译 + 自动校验 + 失败回灌重试一次
+python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" -o design.json
+
+# 没有接口（多数情况）：把提示词取出来，你自己照它输出 design.json
+python scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" --print-prompt
+```
+
+翻译时守四条，做不到就直说做不到，不要硬编：
+
+1. **引脚号必须来自器件真实定义**，不能按左右顺序猜（LED 的 1 脚是阳极，电阻的 1 脚在左边，两者相反）。
+2. **立创编号必须是真实存在的**，不确定就问用户或用参考表里的。
+3. **两引脚之间夹着别的引脚时给 `via` 折点**，否则导线穿脚短路，而 DRC 不一定报。
+4. **编不出可用的需求单时，把缺什么告诉用户**（例如「ME6211 的封装库里没有」），不要为了凑出结果去减需求。
 
 ## 增量改版
 

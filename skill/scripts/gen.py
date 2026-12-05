@@ -21,6 +21,7 @@ sys.path.insert(0, HERE)
 
 import lceda_cli
 import preflight
+import design_check
 
 BUILD_TEMPLATE = os.path.join(HERE, "js", "build.js.tmpl")
 CREATE_TEMPLATE = os.path.join(HERE, "js", "create_project.js.tmpl")
@@ -37,24 +38,16 @@ def load_design(path):
     with open(path, encoding="utf-8") as f:
         design = json.load(f)
 
-    if not design.get("components"):
-        raise ValueError("design.components 为空，没有器件可放")
-    if not isinstance(design.get("wires", []), list):
-        raise ValueError("design.wires 必须是数组")
+    errors, warnings, _ = design_check.validate(design)
+    for w in warnings:
+        print(f"[需求单提醒] {w}")
+    if errors:
+        detail = "\n  - ".join(errors)
+        raise ValueError(f"需求单校验未通过，共 {len(errors)} 处：\n  - {detail}")
 
     for idx, c in enumerate(design["components"]):
-        for key in ("designator", "lcsc"):
-            if not c.get(key):
-                raise ValueError(f"components[{idx}] 缺少 {key}")
         c.setdefault("x", 300)
         c.setdefault("y", 200 + idx * 100)
-
-    for idx, w in enumerate(design.get("wires", [])):
-        pins = w.get("pins") or []
-        if len(pins) != 2:
-            raise ValueError(f"wires[{idx}] 必须是两引脚连接")
-        if not w.get("net"):
-            raise ValueError(f"wires[{idx}] 缺少 net")
 
     board = design.setdefault("board", {})
     board.setdefault("width", 30)
@@ -402,15 +395,16 @@ def main():
     ap.add_argument("--lock", help="按给定账本做锁定校验（改版用）")
     args = ap.parse_args()
 
-    ok, _ = preflight.check()
-    if not ok:
-        print("\n环境不满足，已终止。")
-        return 2
-
+    # 先校验需求单：毫秒级失败，不必等环境检查，也不留下半成品工程
     try:
         design = load_design(args.design)
     except Exception as exc:
         print(f"\n需求单有误: {exc}")
+        return 2
+
+    ok, _ = preflight.check()
+    if not ok:
+        print("\n环境不满足，已终止。")
         return 2
 
     lock = None

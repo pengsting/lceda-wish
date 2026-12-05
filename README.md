@@ -51,6 +51,8 @@
 | 导出 BOM / 坐标 / Gerber | 通 |
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
 | DRC 闭环收敛：定位 → 修复 → 重跑 → 止损 | 通（原理图，实测 1 轮归零） |
+| 需求单契约校验（毫秒级，错误定位到字段） | 通（案例 E） |
+| 自然语言 → 需求单 | 适配层已就绪，**模型调用未实测**（本机无密钥，见「模型接入」） |
 | 原地改版（同一工程内改） | **做不到**，见落盘限制 |
 | ERC 单列检查 | 未开始 |
 
@@ -70,10 +72,13 @@ lceda-wish/
 ├── skill/
 │   ├── SKILL.md           给 AI 的作业指导书
 │   ├── references/
-│   │   └── error-playbook.md  规则码 → 修复动作
+│   │   ├── error-playbook.md  规则码 → 修复动作
+│   │   └── design-schema.md   需求单契约（自然语言入口的地基）
 │   └── scripts/
 │       ├── preflight.py   环境自检
 │       ├── lceda_cli.py   CLI 封装
+│       ├── design_check.py 需求单校验（不启动 EDA）
+│       ├── nl2design.py   自然语言 → 需求单（可选模型适配层）
 │       ├── gen.py         生成 + 网表断言 + 账本
 │       ├── revise.py      改版编排 + 锁定校验
 │       ├── converge.py    闭环收敛 + 止损
@@ -82,7 +87,8 @@ lceda-wish/
 │   ├── a-coldstart/       从零生成一路 LED 指示电路
 │   ├── b-revise/          基线之上追加第二路，锁定部分零改动
 │   ├── c-converge/        带悬空导线，收敛到 DRC 归零
-│   └── d-power/           5V 转 3.3V 电源板，多器件多网络绕线
+│   ├── d-power/           5V 转 3.3V 电源板，多器件多网络绕线
+│   └── e-nl/              自然语言入口契约（不依赖模型即可判定）
 └── demo/                  演示脚本
 ```
 
@@ -125,7 +131,7 @@ python skill/scripts/preflight.py   # 期望四项全 OK
 每个案例都是「固定输入 → 脚本执行 → 断言校验」，**不需要大模型 API Key** 即可复现。
 
 ```bash
-# 一次跑完四个案例，最后打印汇总
+# 一次跑完五个案例，最后打印汇总
 bash demo/run-all.sh
 
 # 也可以单独跑
@@ -133,10 +139,12 @@ cd cases/a-coldstart && bash run.sh   # 从零生成：原理图 + PCB + 制造�
 cd cases/b-revise   && bash run.sh   # 增量改版：锁定部分零改动
 cd cases/c-converge && bash run.sh   # 闭环收敛：1 条报错 -> 0 条
 cd cases/d-power    && bash run.sh   # 电源板：5 器件 4 网络，含绕线与警告声明
+cd cases/e-nl       && bash run.sh   # 自然语言入口契约：合法放行、非法拦截
 
-# 反向验证（两条底线，都必须是 FAIL）
+# 反向验证（三条底线，都必须是 FAIL）
 cd cases/c-converge && bash run.sh --max-rounds 0   # 不做修复，不许报通过
 cd cases/c-converge && bash run-safety.sh           # 动作必定失败，2 轮后必须止损
+python skill/scripts/design_check.py cases/e-nl/bad-design.json   # 坏需求单必须被拒
 ```
 
 每个案例的最后一行是 `=== 判定: PASS ===`（或 FAIL 加具体原因），退出码 0 / 1。
@@ -152,6 +160,48 @@ cd cases/c-converge && bash run-safety.sh           # 动作必定失败，2 轮
 ```powershell
 & "C:\Program Files\Git\bin\bash.exe" demo\run-all.sh
 ```
+
+## 模型接入与兼容性
+
+**核心链路不依赖模型。** 五个案例全部是确定性脚本，没有 API Key 也能跑通并给出 PASS/FAIL ——
+评委在自己机器上 clone 下来即可复现，不会因为缺密钥而卡住。
+
+**模型只出现在一个可选位置：把一句话翻译成需求单。**
+
+```
+一句话需求  →  nl2design.py（可选，任意 OpenAI 兼容接口）  →  design.json
+                     ↓ 没有接口时：只输出提示词，交给任意 Agent 翻译
+design.json →  design_check.py（契约校验，毫秒级）  →  gen.py  →  工程 + 制造文件
+```
+
+适配层用 OpenAI 兼容的 `/chat/completions`，厂商与模型通过参数切换，不绑定任何一家：
+
+| 参数 | 环境变量 | 说明 |
+|---|---|---|
+| `--base-url` | `OPENAI_BASE_URL` | 默认 `https://api.openai.com/v1`；换厂商只改这一项 |
+| `--model` | `OPENAI_MODEL` | 记录到运行结果，提交时注明模型名与版本 |
+| `--api-key` | `OPENAI_API_KEY` | 没有则退化为「只生成提示词」模式 |
+
+**实测状态（如实标注）**
+
+| 层 | 状态 | 证据 |
+|---|---|---|
+| 需求单契约（限制模型的输出空间） | **已实测** | `cases/e-nl`：3 份合法需求单全放行，1 份故意写坏的报出 7 处具体错误 |
+| 模型翻译调用 | **未实测** | 本机无任何厂商密钥；接口调用代码未经真实请求验证 |
+
+补一次可复现运行记录：
+
+```bash
+set OPENAI_API_KEY=sk-xxx
+set OPENAI_MODEL=<厂商模型名>
+cd cases/e-nl && bash run.sh
+```
+
+产物 `cases/e-nl/out/model-run.json` 会记录模型名、每条需求原文、翻译结果与校验结论，
+可直接作为「至少验证一家厂商」的运行记录。
+
+**换模型不换契约。** 换厂商只需改 `--base-url` 与 `--model`；`design_check.py` 与 `gen.py`
+不感知模型存在，因此不同模型的输出好坏可被同一把尺子比较。
 
 ## 已知局限
 

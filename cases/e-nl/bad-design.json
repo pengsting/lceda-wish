@@ -1,0 +1,13 @@
+{
+  "title": "bad-sample",
+  "components": [
+    { "designator": "R1", "lcsc": "C25804", "x": 300 },
+    { "designator": "R1", "lcsc": "10k", "x": "三百" }
+  ],
+  "wires": [
+    { "pins": ["R1.1", "R9.1"], "net": "A" },
+    { "pins": ["R1.1"], "net": "B" },
+    { "pins": ["R1.1", "R1.2"], "net": "A", "via": [[1, 2], [3]] }
+  ],
+  "allowWarnings": ["CHECKFLOATPIN:U1.4"]
+}
