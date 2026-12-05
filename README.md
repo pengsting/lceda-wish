@@ -112,15 +112,20 @@ lceda-wish/
 
 ### 逐项验证
 
-关掉终端重开，依次执行：
+关掉终端重开，先跑一键自检：
 
 ```bash
-python --version              # 期望 Python 3.9 以上；若报错说明 PATH 没配好
-lceda-pro doctor              # 期望 "connected":true 与 "versionMatch":true
-python skill/scripts/preflight.py   # 期望四项全 OK
+python --version                     # 期望 Python 3.9 以上；报错说明 PATH 没配好
+python skill/scripts/preflight.py    # 期望四项全 OK
 ```
 
-三项都过再往下跑案例，否则会遇到看不懂的报错。
+`preflight.py` 会自己去找客户端安装目录，检查四件事：可执行文件、版本 ≥ 4.1.94、端点连通、版本一致。缺什么直接说缺什么。
+
+> 想单独验客户端也可以：`lceda-pro doctor`，期望 `"connected":true`。
+> **若提示找不到命令**（很常见，安装包不会自动加 PATH），改用完整路径
+> `"D:\lceda-pro\lceda-pro.exe" doctor`，或者跳过——`preflight.py` 已经验过这一项了。
+
+两项都过再往下跑案例，否则会遇到看不懂的报错。
 
 > Windows 提示：`python` 若被「应用商店占位符」劫持（执行后无输出、退出码 9009），
 > 说明 PATH 里那个是空壳。到「设置 → 应用 → 应用执行别名」里关掉 `python.exe` 与 `python3.exe`，
