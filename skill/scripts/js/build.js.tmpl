@@ -152,6 +152,25 @@ if (!schTab) fail('openSch', '打开原理图失败');
 await eda.dmt_EditorControl.waitForDocumentReady(schTab);
 await eda.sch_Document.waitForAllDocsConsistent();
 
+// 采集每个器件的身份键（Unique ID）与最终坐标，这是改版锁定与验收的判据
+for (var u = 0; u < out.components.length; u++) {
+  var cg = await eda.sch_SourcePrimitiveComponent.get({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    primitiveId: out.components[u].primitiveId
+  });
+  if (cg && cg.ok) {
+    out.components[u].uniqueId = cg.value.properties['Unique ID'] || null;
+    out.components[u].lcsc = cg.value.properties['Supplier Part'] || out.components[u].lcsc;
+    out.components[u].x = cg.value.x;
+    out.components[u].y = cg.value.y;
+  } else {
+    out.components[u].uniqueId = null;
+    out.components[u].getErr = cg && cg.error && cg.error.code;
+  }
+}
+
 var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
 if (!nf) fail('netlist', '返回 undefined，原理图可能未激活');
 out.netlist = String((await nf.text()) || '');

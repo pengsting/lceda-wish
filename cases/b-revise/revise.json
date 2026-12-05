@@ -1,0 +1,21 @@
+{
+  "title": "led-indicator",
+  "description": "lceda-wish 案例 B 改版：在原有单路指示电路上追加第二路，原有部分必须零改动",
+  "board": { "width": 100, "height": 80 },
+  "revise": {
+    "unlockComponents": [],
+    "unlockNets": []
+  },
+  "components": [
+    { "designator": "R1", "lcsc": "C25804", "x": 300, "y": 200 },
+    { "designator": "D1", "lcsc": "C2286", "x": 300, "y": 300 },
+    { "designator": "R2", "lcsc": "C25804", "x": 300, "y": 400 },
+    { "designator": "D2", "lcsc": "C2286", "x": 300, "y": 500 }
+  ],
+  "wires": [
+    { "pins": ["R1.1", "D1.2"], "net": "LED_K" },
+    { "pins": ["R1.2", "D1.1"], "net": "LED_A" },
+    { "pins": ["R2.1", "D2.2"], "net": "LED_K2" },
+    { "pins": ["R2.2", "D2.1"], "net": "LED_A2" }
+  ]
+}

@@ -46,6 +46,37 @@ python scripts/gen.py --design design.json --report out/report.json
 
 3. 看最后一行判定。`PASS` 才算成功；`FAIL` 会列出具体问题（哪条网络缺引脚、DRC 剩几条）。
 
+## 增量改版
+
+用户说「加一路 LED」「再并一颗电容」这类**在已有设计上追加**的请求，走改版流程，不要重新画一遍。
+
+1. 先有基线账本（首次生成时用 `--ledger` 存下来）：
+
+```bash
+python scripts/gen.py --design base.json --ledger out/ledger.base.json --report out/report.base.json
+```
+
+2. 写出改版需求单：**基线内容原样保留**，末尾追加新器件与新网络。要在原有网络上加引脚、或要挪动原有器件，必须在 `revise` 块里显式解锁，否则会被拦下：
+
+```json
+{
+  "title": "led-indicator",
+  "revise": { "unlockComponents": [], "unlockNets": [] },
+  "components": [ "...基线全部器件...", { "designator": "R2", "lcsc": "C25804", "x": 300, "y": 400 } ],
+  "wires": [ "...基线全部网络...", { "pins": ["R2.1", "D2.2"], "net": "LED_K2" } ]
+}
+```
+
+3. 一条命令跑完基线与改版并比对：
+
+```bash
+python scripts/revise.py --base base.json --revise revise.json --out out
+```
+
+判定规则（全部机器可判）：锁定器件的 `(Unique ID, 立创编号, x, y)` 四项逐字不变；锁定网络引脚集合不变；「被改动」「被删除」必须为空；新增至少一项。
+
+**这条是硬规矩**：用户要求改动已锁定的部分时，先解释「改这个会动到已确认的结构」，取得明确同意后再写进 `unlockComponents` / `unlockNets`。不要为了让脚本通过而偷偷解锁。
+
 ## 工程命名
 
 生成的工程名统一为 `preston-<title>`。目录已存在时自动追加序号（`-2`、`-3`），**不会覆盖已有工程**。前缀可通过 `--prefix` 修改。
@@ -66,6 +97,7 @@ python scripts/gen.py --design design.json --report out/report.json
 ## 已知限制
 
 - **PCB 自动布线尚不可用**：器件能导入 PCB、板框能生成、Gerber / BOM / 坐标文件能导出，但 `autoRouting` 实测布通率为 0，PCB DRC 会残留「板框到焊盘间距」与「未连接」两类报错。生成的 PCB 需人工布线。
+- **改版不会原地改写旧工程**：无头会话对已有工程的改动不落盘（`save()` 返回 true 但文件不变，跨会话重开新图元报 `PRIMITIVE_NOT_FOUND`）。改版产物是一个新工程，靠账本证明「锁定部分没动」。要真正的原地改写，得在 GUI 里人工打开并保存。
 - 只支持「器件 + 导线 + 网络名」，不支持电源符号、网络标签、层次图、总线。
 - 走线是简单两段折线（先水平后垂直），不避让器件。
 - 器件必须能在立创库按 C 编号查到，本地自定义器件不支持。
@@ -81,3 +113,5 @@ python scripts/gen.py --design design.json --report out/report.json
 | DRC 布尔返回 false 但 error 为 0 | 严格模式把 warning 也算不通过 | 用详细模式按 `type` 过滤，只看 error / fatalError |
 | 器件放上去但没连上 | 坐标未对齐引脚端点 | 用 `getGeometry` 重新取坐标 |
 | `PRIMITIVE_NOT_FOUND` | 图元 id 错了或器件已删除 | 回读器件列表确认 id |
+| 改完关会话，新图元全没了 | 无头会话不落盘（`save()` 返回 true 也无效） | 别做原地改版，改用 `revise.py` 的账本流程 |
+| `waitForPersistReady` 通过但文件没变 | 该等待接口在无头下不可信 | 不要用它判断落盘成功 |

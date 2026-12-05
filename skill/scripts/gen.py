@@ -207,6 +207,137 @@ def run_stage(template_path, design, session, timeout):
         os.unlink(js_path)
 
 
+# ---------------------------------------------------------------- 约束账本
+
+def build_ledger(design, result):
+    """把本次生成的实际状态固化成账本：身份键、坐标、网络归属。"""
+    comps = []
+    for c in result.get("components") or []:
+        comps.append({
+            "designator": c.get("designator"),
+            "lcsc": c.get("lcsc"),
+            "name": c.get("name"),
+            "uniqueId": c.get("uniqueId"),
+            "primitiveId": c.get("primitiveId"),
+            "x": c.get("x"),
+            "y": c.get("y"),
+        })
+    nets = parse_netlist(result.get("netlist") or "")
+    return {
+        "schema": 1,
+        "title": design.get("title"),
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "components": comps,
+        "nets": {name: [[d, p] for d, p in pins] for name, pins in nets.items()},
+        "drcCount": (result.get("drc") or {}).get("count"),
+        "board": {
+            "frameRect": (result.get("pcb") or {}).get("frameRect"),
+        },
+    }
+
+
+def _unlocked(design, key):
+    return set((design.get("revise") or {}).get(key) or [])
+
+
+def check_lock_before(lock, design):
+    """改版动手前：确认锁定项没被需求单悄悄改掉，避免"改版"变成"重画"。"""
+    problems = []
+    by_des = {c.get("designator"): c for c in design.get("components") or []}
+    free = _unlocked(design, "unlockComponents")
+
+    for lc in lock.get("components") or []:
+        d = lc.get("designator")
+        if d in free:
+            continue
+        c = by_des.get(d)
+        if c is None:
+            problems.append(f"锁定器件 {d} 在改版需求单里缺失（不允许删除锁定器件）")
+            continue
+        if c.get("lcsc") != lc.get("lcsc"):
+            problems.append(f"锁定器件 {d} 型号被改：{lc.get('lcsc')} -> {c.get('lcsc')}")
+        for axis in ("x", "y"):
+            if lc.get(axis) is not None and c.get(axis) != lc.get(axis):
+                problems.append(
+                    f"锁定器件 {d} 坐标 {axis} 被改：{lc.get(axis)} -> {c.get(axis)}"
+                )
+    return problems
+
+
+def verify_lock_after(lock, result):
+    """改版完成后：锁定区域的每一项都必须与账本逐字一致。"""
+    problems = []
+    new = {c.get("designator"): c for c in result.get("components") or []}
+    for lc in lock.get("components") or []:
+        d = lc.get("designator")
+        c = new.get(d)
+        if not c:
+            problems.append(f"锁定器件 {d} 生成后消失")
+            continue
+        if lc.get("uniqueId") and c.get("uniqueId") != lc.get("uniqueId"):
+            problems.append(
+                f"锁定器件 {d} 身份键变化：{lc.get('uniqueId')} -> {c.get('uniqueId')}"
+                "（说明走了删旧建新，PCB 关联会断）"
+            )
+        if c.get("lcsc") != lc.get("lcsc"):
+            problems.append(f"锁定器件 {d} 型号变化：{lc.get('lcsc')} -> {c.get('lcsc')}")
+        if (c.get("x"), c.get("y")) != (lc.get("x"), lc.get("y")):
+            problems.append(
+                f"锁定器件 {d} 坐标变化：({lc.get('x')},{lc.get('y')}) -> "
+                f"({c.get('x')},{c.get('y')})"
+            )
+
+    nets = parse_netlist(result.get("netlist") or "")
+    free_nets = set((lock.get("_unlockNets") or []))
+    for name, pins in (lock.get("nets") or {}).items():
+        if name in free_nets:
+            continue
+        want = {(d, p) for d, p in pins}
+        got = set(nets.get(name) or [])
+        if want != got:
+            detail = []
+            missing = want - got
+            extra = got - want
+            if missing:
+                detail.append("缺失 " + ", ".join(f"{d}-{p}" for d, p in sorted(missing)))
+            if extra:
+                detail.append("多出 " + ", ".join(f"{d}-{p}" for d, p in sorted(extra)))
+            problems.append(f"锁定网络 {name} 引脚集合变化：" + "；".join(detail))
+    return problems
+
+
+def diff_ledgers(lock, new):
+    """给改版报告用：列出哪块被动过、哪块没动。"""
+    old_c = {c["designator"]: c for c in lock.get("components") or []}
+    new_c = {c["designator"]: c for c in new.get("components") or []}
+    kept, changed, added = [], [], []
+    for d, c in new_c.items():
+        if d not in old_c:
+            added.append(c)
+        elif (c.get("uniqueId"), c.get("lcsc"), c.get("x"), c.get("y")) == (
+                old_c[d].get("uniqueId"), old_c[d].get("lcsc"),
+                old_c[d].get("x"), old_c[d].get("y")):
+            kept.append(c)
+        else:
+            changed.append((old_c[d], c))
+
+    old_n = lock.get("nets") or {}
+    new_n = new.get("nets") or {}
+    same_nets, new_nets, gone_nets = [], [], []
+    for name, pins in new_n.items():
+        if name not in old_n:
+            new_nets.append(name)
+        elif sorted(map(tuple, old_n[name])) == sorted(map(tuple, pins)):
+            same_nets.append(name)
+        else:
+            new_nets.append(name)
+    for name in old_n:
+        if name not in new_n:
+            gone_nets.append(name)
+    return {"kept": kept, "changed": changed, "added": added,
+            "sameNets": same_nets, "newNets": new_nets, "goneNets": gone_nets}
+
+
 def main():
     ap = argparse.ArgumentParser(description="从需求单生成嘉立创EDA工程")
     ap.add_argument("--design", required=True, help="需求单 JSON 路径")
@@ -215,6 +346,8 @@ def main():
     ap.add_argument("--keep-session", action="store_true", help="保留会话便于排查")
     ap.add_argument("--prefix", default=DEFAULT_PREFIX,
                     help=f"工程名前缀，默认 {DEFAULT_PREFIX}")
+    ap.add_argument("--ledger", help="把本次生成状态写成约束账本 JSON")
+    ap.add_argument("--lock", help="按给定账本做锁定校验（改版用）")
     args = ap.parse_args()
 
     ok, _ = preflight.check()
@@ -227,6 +360,21 @@ def main():
     except Exception as exc:
         print(f"\n需求单有误: {exc}")
         return 2
+
+    lock = None
+    if args.lock:
+        with open(args.lock, encoding="utf-8") as f:
+            lock = json.load(f)
+        lock["_unlockNets"] = sorted(_unlocked(design, "unlockNets"))
+        lock_problems = check_lock_before(lock, design)
+        if lock_problems:
+            print("\n=== 判定: FAIL ===")
+            print("改版需求单违反了锁定约束，未开始生成：")
+            for p in lock_problems:
+                print(f"  - {p}")
+            return 1
+        print(f"锁定校验通过：{len(lock.get('components') or [])} 个器件 / "
+              f"{len(lock.get('nets') or {})} 个网络未越权")
 
     wanted = design.get("title")
     design["title"] = unique_title(design, args.prefix)
@@ -268,6 +416,8 @@ def main():
     written = write_artifacts(result, artifact_dir)
 
     problems, warnings = verify(design, result)
+    if lock is not None:
+        problems.extend(verify_lock_after(lock, result))
 
     print("\n=== 生成结果 ===")
     print(f"工程名  : {design['title']}")
@@ -311,6 +461,27 @@ def main():
             print(f"  - {p}")
     else:
         print("\n=== 判定: PASS ===")
+
+    ledger = build_ledger(design, result)
+    if args.ledger:
+        os.makedirs(os.path.dirname(os.path.abspath(args.ledger)) or ".", exist_ok=True)
+        with open(args.ledger, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, ensure_ascii=False, indent=2)
+        print(f"账本已写入: {args.ledger}")
+
+    if lock is not None:
+        d = diff_ledgers(lock, ledger)
+        print("\n=== 改版变更清单 ===")
+        print(f"  保持原样 : {len(d['kept'])} 个器件  "
+              f"({', '.join(c['designator'] for c in d['kept']) or '无'})")
+        print(f"  新增     : {len(d['added'])} 个器件  "
+              f"({', '.join(c['designator'] for c in d['added']) or '无'})")
+        print(f"  被改动   : {len(d['changed'])} 个器件  "
+              f"({', '.join(c['designator'] for _, c in d['changed']) or '无'})")
+        print(f"  网络未变 : {', '.join(d['sameNets']) or '无'}")
+        print(f"  网络新增 : {', '.join(d['newNets']) or '无'}")
+        if d["goneNets"]:
+            print(f"  网络消失 : {', '.join(d['goneNets'])}")
 
     if args.report:
         slim = dict(result)
