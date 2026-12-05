@@ -258,16 +258,16 @@ if (DESIGN.autoPlace === true) {
     if (vertical) {
       cx4 = hp.x;
       cy4 = hp.y + hdir[1] * (LEAD + 20);
-      rotList = [180, 0, 90, 270];
+      rotList = [0, 90, 180, 270];
     } else {
       cy4 = hp.y;
       cx4 = hp.x + hdir[0] * (LEAD + 20);
-      rotList = [0, 180, 90, 270];
+      rotList = [0, 90, 180, 270];
     }
 
     var target = { x: hp.x + hdir[0] * LEAD, y: hp.y + hdir[1] * LEAD };
     var best = null;
-    for (var rt = 0; rt < rotList.length && !best; rt++) {
+    for (var rt = 0; rt < rotList.length; rt++) {   // 必须四个角度都试，不能一有结果就停
       try {
         await eda.sch_SourcePrimitiveComponent.remove({
           projectId: ID.projectId, schematicName: ID.schematicName,
@@ -297,7 +297,12 @@ if (DESIGN.autoPlace === true) {
       if (!supPin4 || !gndPin4) continue;
 
       // 电源脚必须朝着芯片那一侧，否则导线要横穿电容本体
-      var d4 = Math.abs(supPin4.x - target.x) + Math.abs(supPin4.y - target.y);
+      // 朝向硬判据：本体是竖的就要求两脚同 x，横的就要求两脚同 y。
+      // 不靠"这个库 0603 的 0 度是竖还是横"这种约定（已经错过两次）。
+      var pinsVertical = Math.abs(supPin4.x - gndPin4.x) < 1;
+      var orientOk = (pinsVertical === vertical);
+      var d4 = Math.abs(supPin4.x - target.x) + Math.abs(supPin4.y - target.y) +
+               (orientOk ? 0 : 100000);
       if (!best || d4 < best.dist) {
         best = { dist: d4, rot: rotList[rt], sup: supPin4, gnd: gndPin4, pins: pl4, x: cx4, y: cy4 };
       }
@@ -403,9 +408,11 @@ if (USE_FLAGS) {
 var sides = ORTHO.pinSides(pinMap).sides;
 var OUT_DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
 function rotOf(dir) {
-  if (dir[1] < 0) return 0;     // 朝上
+  // 注意：这里是坐标方向，+y 在图上朝上。符号本体要朝 dir 伸出去，
+  // 写反了就会变成"符号压在导线上"（上一版 63/64 脚就是这么错的）。
+  if (dir[1] > 0) return 0;     // 朝上
   if (dir[0] > 0) return 90;    // 朝右
-  if (dir[1] > 0) return 180;   // 朝下
+  if (dir[1] < 0) return 180;   // 朝下
   return 270;                   // 朝左
 }
 out.flags = [];
@@ -501,6 +508,13 @@ for (var si = 0; si < 4; si++) {
     if (!stub || !stub.ok) fail('stub ' + job.ref, JSON.stringify(stub && stub.error));
     out.stubWires.push({ ref: job.ref, net: job.net, line: [pt.x, pt.y, ex, ey] });
 
+    // 电容脚上本来就连着导线，符号顺着导线摆会压在线上 -> 侧过来放
+    var isCapPin = false;
+    for (var cwRef = 0; cwRef < (out.capWiring || []).length; cwRef++) {
+      if (out.capWiring[cwRef].designator === job.ref.split('.')[0]) { isCapPin = true; break; }
+    }
+    var rot2 = isCapPin ? ((dir2[1] !== 0) ? 90 : 0) : rotOf(dir2);
+
     var useLabel = (DESIGN.powerStyle === 'label') && !anchorRefOf[job.ref];
     if (!useLabel) {
       var fres = await eda.sch_SourcePrimitiveComponent.addNetFlag({
@@ -513,10 +527,10 @@ for (var si = 0; si < 4; si++) {
         net: job.net,
         x: ex,
         y: ey,
-        rotation: rotOf(dir2)
+        rotation: rot2
       });
       out.flags.push({
-        ref: job.ref, net: job.net, side: sd2, len: job.len, at: [ex, ey],
+        ref: job.ref, net: job.net, side: sd2, len: job.len, at: [ex, ey], rotation: rot2,
         ok: !!(fres && fres.ok),
         err: fres && !fres.ok ? fres.error : null
       });
@@ -674,6 +688,61 @@ for (var q = 0; q < sArr.length; q++) {
   out.drc.byType[tname] = (out.drc.byType[tname] || 0) + 1;
 }
 out.drc.items = sArr.slice(0, 50);
+
+// ---- 人工画法判据（不是"能不能连通"，而是"像不像人画的"）
+// ① 导线不得穿过任何器件本体（上一轮 19/32 脚的线就穿进了电容里）
+// ② 电源/地符号不得与导线共线（符号本体顺着导线摆，就会盖在线上）
+try {
+  var bodies = ORTHO.pinSides(pinMap).bodies || [];
+  out.layoutViolations = [];
+  var allSegs = [];
+  for (var wq = 0; wq < out.wires.length; wq++) {
+    var lq = out.wires[wq].line;
+    for (var sq = 0; sq + 3 < lq.length; sq += 2) {
+      allSegs.push({ net: out.wires[wq].net, x1: lq[sq], y1: lq[sq + 1], x2: lq[sq + 2], y2: lq[sq + 3] });
+    }
+  }
+  for (var sq2 = 0; sq2 < allSegs.length; sq2++) {
+    var sg = allSegs[sq2];
+    var lo = { x: Math.min(sg.x1, sg.x2), y: Math.min(sg.y1, sg.y2) };
+    var hi = { x: Math.max(sg.x1, sg.x2), y: Math.max(sg.y1, sg.y2) };
+    for (var bq = 0; bq < bodies.length; bq++) {
+      var bd = bodies[bq];
+      if (bd.w < 1 && bd.h < 1) continue;
+      // 线段与本体矩形有重叠，且线段两端不是"贴在本体边缘"的引脚线，就算穿本体
+      var overlap = Math.min(hi.x, bd.maxX) - Math.max(lo.x, bd.minX) >= 0 &&
+                    Math.min(hi.y, bd.maxY) - Math.max(lo.y, bd.minY) >= 0;
+      if (!overlap) continue;
+      // 真的伸进本体内部（不是只擦边）才算
+      var insideX = Math.min(hi.x, bd.maxX - 5) - Math.max(lo.x, bd.minX + 5);
+      var insideY = Math.min(hi.y, bd.maxY - 5) - Math.max(lo.y, bd.minY + 5);
+      if (insideX > 0 || insideY > 0) {
+        out.layoutViolations.push('导线穿过器件 ' + bd.des + ' 本体：' +
+          '[(' + sg.x1 + ',' + sg.y1 + ')-(' + sg.x2 + ',' + sg.y2 + ')]');
+      }
+      break;
+    }
+  }
+  // ② 符号与导线共线
+  for (var fq = 0; fq < out.flags.length; fq++) {
+    var fl2 = out.flags[fq];
+    var ax = fl2.at[0], ay = fl2.at[1];
+    for (var sq3 = 0; sq3 < allSegs.length; sq3++) {
+      var s3 = allSegs[sq3];
+      var touch = (Math.abs(s3.x1 - ax) < 0.01 && Math.abs(s3.y1 - ay) < 0.01) ||
+                  (Math.abs(s3.x2 - ax) < 0.01 && Math.abs(s3.y2 - ay) < 0.01);
+      if (!touch) continue;
+      var hseg = Math.abs(s3.y1 - s3.y2) < 0.01;
+      var vseg = Math.abs(s3.x1 - s3.x2) < 0.01;
+      // 符号朝向是竖（0/180）而导线也是竖的，两者共线，符号会压在线上
+      var flagVertical = (fl2.rotation === undefined) ? true : (fl2.rotation % 180 === 0);
+      if ((flagVertical && vseg) || (!flagVertical && hseg)) {
+        out.layoutViolations.push('符号与导线重合：' + fl2.ref + ' / ' + fl2.net +
+          '（rotation=' + fl2.rotation + '）');
+      }
+    }
+  }
+} catch (e) { out.layoutViolations = ['判据执行失败：' + String(e && e.message)]; }
 
 // ---- 自查：把这一页原理图渲染成 PNG，人不用打开 EDA 也能看画得对不对
 // 渲染区域按所有引脚 + 符号末端取包围盒，再留出标注文字的空间。

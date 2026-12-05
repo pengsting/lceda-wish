@@ -261,6 +261,10 @@ def verify(design, result):
         if not lb.get("ok"):
             problems.append(f"网络标签放置失败：{lb.get('ref')} / {lb.get('net')} → {lb.get('err')}")
 
+    # 人工画法判据：导线不穿器件本体、符号不与导线共线
+    for v in (result.get("layoutViolations") or [])[:8]:
+        problems.append(f"画法违规：{v}")
+
     artifacts = result.get("artifacts") or {}
     # 只看原理图时（skipPcb）不做工艺文件判定
     if design.get("skipPcb") is not True:
