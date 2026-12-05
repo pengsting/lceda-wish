@@ -255,8 +255,10 @@ if (DESIGN.autoPlace === true) {
 
     // 电容中心：放在引脚外 LEAD+20 处，让它的电源脚正好离引脚 LEAD
     var cx4, cy4, rotList;
+    // 上下边的引脚：电容要横向让开一格，否则会和相邻那颗地脚的地符号挤在 10 单位里
+    var CAP_SHIFT = 50;
     if (vertical) {
-      cx4 = hp.x;
+      cx4 = hp.x + CAP_SHIFT;
       cy4 = hp.y + hdir[1] * (LEAD + 20);
       rotList = [0, 90, 180, 270];
     } else {
@@ -265,7 +267,8 @@ if (DESIGN.autoPlace === true) {
       rotList = [0, 90, 180, 270];
     }
 
-    var target = { x: hp.x + hdir[0] * LEAD, y: hp.y + hdir[1] * LEAD };
+    var target = { x: (vertical ? hp.x + CAP_SHIFT : hp.x + hdir[0] * LEAD),
+                   y: (vertical ? hp.y + hdir[1] * LEAD : hp.y) };
     var best = null;
     for (var rt = 0; rt < rotList.length; rt++) {   // 必须四个角度都试，不能一有结果就停
       try {
@@ -407,13 +410,12 @@ if (USE_FLAGS) {
 
 var sides = ORTHO.pinSides(pinMap).sides;
 var OUT_DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
-function rotOf(dir) {
-  // 注意：这里是坐标方向，+y 在图上朝上。符号本体要朝 dir 伸出去，
-  // 写反了就会变成"符号压在导线上"（上一版 63/64 脚就是这么错的）。
-  if (dir[1] > 0) return 0;     // 朝上
-  if (dir[0] > 0) return 90;    // 朝右
-  if (dir[1] < 0) return 180;   // 朝下
-  return 270;                   // 朝左
+function rotOf(cls, dir) {
+  // 坐标方向：本图 +y 朝上。
+  // +3V3 符号 0° 时本体朝上，GND 符号 0° 时本体朝下 —— 两者恰好相反，
+  // 用同一张表必然把其中一种翻面（改了电源就坏地，改了地就坏电源，已经各错一次）。
+  var power = dir[1] > 0 ? 0 : (dir[0] > 0 ? 90 : (dir[1] < 0 ? 180 : 270));
+  return cls === 'ground' ? (power + 180) % 360 : power;
 }
 out.flags = [];
 out.stubWires = [];
@@ -508,12 +510,7 @@ for (var si = 0; si < 4; si++) {
     if (!stub || !stub.ok) fail('stub ' + job.ref, JSON.stringify(stub && stub.error));
     out.stubWires.push({ ref: job.ref, net: job.net, line: [pt.x, pt.y, ex, ey] });
 
-    // 电容脚上本来就连着导线，符号顺着导线摆会压在线上 -> 侧过来放
-    var isCapPin = false;
-    for (var cwRef = 0; cwRef < (out.capWiring || []).length; cwRef++) {
-      if (out.capWiring[cwRef].designator === job.ref.split('.')[0]) { isCapPin = true; break; }
-    }
-    var rot2 = isCapPin ? ((dir2[1] !== 0) ? 90 : 0) : rotOf(dir2);
+    var rot2 = rotOf(ORTHO.netClass(job.net), dir2);
 
     var useLabel = (DESIGN.powerStyle === 'label') && !anchorRefOf[job.ref];
     if (!useLabel) {
@@ -723,6 +720,28 @@ try {
       break;
     }
   }
+  // ③ 符号本体压在器件上：符号从锚点朝 dir 伸出约 25 单位，与器件本体相交即违规
+  for (var fq2 = 0; fq2 < out.flags.length; fq2++) {
+    var fl3 = out.flags[fq2];
+    var d3x = 0, d3y = 0;
+    if (fl3.side === 'R') d3x = 1; else if (fl3.side === 'L') d3x = -1;
+    else if (fl3.side === 'B') d3y = 1; else d3y = -1;
+    var hx = fl3.at[0] + d3x * 25, hy = fl3.at[1] + d3y * 25;
+    var bx1 = Math.min(fl3.at[0], hx), bx2 = Math.max(fl3.at[0], hx);
+    var by1 = Math.min(fl3.at[1], hy), by2 = Math.max(fl3.at[1], hy);
+    for (var b3 = 0; b3 < bodies.length; b3++) {
+      var bd3 = bodies[b3];
+      if (bd3.w < 1 && bd3.h < 1) continue;
+      if (bx2 < bd3.minX || bx1 > bd3.maxX || by2 < bd3.minY || by1 > bd3.maxY) continue;
+      // 符号自己那个器件的脚贴边不算，必须真的压进去
+      if (Math.min(bx2, bd3.maxX - 5) - Math.max(bx1, bd3.minX + 5) > 0 ||
+          Math.min(by2, bd3.maxY - 5) - Math.max(by1, bd3.minY + 5) > 0) {
+        out.layoutViolations.push('符号压在器件 ' + bd3.des + ' 上：' + fl3.ref + ' / ' + fl3.net);
+      }
+      break;
+    }
+  }
+
   // ② 符号与导线共线
   for (var fq = 0; fq < out.flags.length; fq++) {
     var fl2 = out.flags[fq];
