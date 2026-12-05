@@ -4,7 +4,7 @@
 
 ## 0. 开终端前的准备
 
-- 关掉所有终端窗口重开一个（PATH 改动只对新窗口生效）
+- **关掉所有终端窗口重开一个**（PATH 改动只对新窗口生效）。用普通权限的「终端」即可，不需要管理员。
 - 先确认三件事：
 
 ```bash
@@ -14,6 +14,10 @@ cd D:/lceda-wish && python skill/scripts/preflight.py
 ```
 
 期望：Python 3.9+、`"connected":true`、自检四项全 `OK`。
+
+> `python --version` 什么都没打印、或退出码 9009 → 命中了 Windows 应用商店的占位程序。
+> 关掉终端重开一次；仍不行就去「设置 → 应用 → 高级应用设置 → 应用执行别名」，
+> 把 `python.exe` / `python3.exe` 两个开关关掉。
 
 ## 1. 素材①：四个案例全量跑（约 8 分钟）
 
@@ -40,6 +44,8 @@ bash demo/run-all.sh
 
 ## 2. 素材②：看 EDA 里的成品
 
+先**只留一个 EDA 窗口**，关掉其他已打开的工程，避免录进无关画面。
+
 ```
 C:\Users\<你的用户名>\Documents\LCEDA-Pro\projects\preston-5v-to-3v3-ldo-3
 ```
@@ -50,7 +56,10 @@ C:\Users\<你的用户名>\Documents\LCEDA-Pro\projects\preston-5v-to-3v3-ldo-3
 lceda-pro open --path "C:/Users/70525/Documents/LCEDA-Pro/projects/preston-5v-to-3v3-ldo-3/preston-5v-to-3v3-ldo-3.eprj3"
 ```
 
-镜头顺序：原理图（5 个器件、4 条网络）→ 切 PCB 看走线 → 看板框尺寸。
+**打开后第一件事：让图纸铺满窗口**。菜单「视图 → 适应窗口」（或双击工程树里的 `P1`）。
+否则画面会停在某个角落，只看到一小块网格 —— 这一段就没法用。
+
+镜头顺序：原理图全图（5 个器件、4 条网络）→ 点工程树的 `PCB1` → PCB 同样先「适应窗口」看走线和板框 → 停下 2 秒。
 
 ## 3. 素材③：异常现场（最容易加分的一段）
 

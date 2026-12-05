@@ -494,8 +494,13 @@ def main():
     pdrc = pcb.get("drc") or {}
     routing = pcb.get("routing") or {}
     print(f"DRC     : 原理图 {drc.get('count')} 条 / PCB {pdrc.get('count')} 条")
+    frame = pcb.get("frameRect") or []
+    if len(frame) == 4:
+        span = (f"{frame[2] - frame[0]:.1f} x {frame[3] - frame[1]:.1f} mm")
+    else:
+        span = "未知"
     print(f"PCB     : 导入 {pcb.get('imported')} / 布线 {routing.get('successNetsCount')}"
-          f" of {routing.get('totalNetsCount')} / 板框 {pcb.get('frameRect')}")
+          f" of {routing.get('totalNetsCount')} / 板框 {span}")
 
     if written:
         print(f"制造文件: {artifact_dir}")
