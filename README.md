@@ -88,22 +88,37 @@ lceda-wish/
 
 ## 环境要求
 
-- 嘉立创EDA专业版客户端 **4.1.94 及以上**（本项目实测于 4.1.126）
-- 客户端以**半离线模式**运行（需联网查询立创器件库）
-- 操作系统：Windows 10 19041+ / macOS / Linux
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| 嘉立创EDA专业版客户端 | **4.1.94+**（实测 4.1.126） | 必须处于**打开状态**，半离线模式（查立创器件库需联网） |
+| Python | **3.9+**（实测 3.12.10 / 3.13.14） | 只用标准库，无需 pip 安装任何包 |
+| bash | Windows 下需 Git for Windows | 案例脚本是 `.sh`；Windows 用 Git Bash 执行 |
+
+操作系统：Windows 10 19041+ / macOS / Linux。
 
 ### 安装步骤
 
-1. 从 <https://lceda.cn/page/download> 下载并安装嘉立创EDA专业版客户端。
-2. 首次启动完成激活（激活码在 <https://lceda.cn/page/desktop-client-activation>）。
-3. 运行模式设为半离线。
-4. 验证：
+1. **装客户端**：从 <https://lceda.cn/page/download> 下载嘉立创EDA专业版并安装。
+2. **激活**：首次启动按提示完成激活（激活码在 <https://lceda.cn/page/desktop-client-activation>）。
+3. **设运行模式**：半离线。
+4. **装 Python**：从 <https://www.python.org/downloads/> 下载 3.9 以上版本，**安装时务必勾选 "Add python.exe to PATH"**。
+5. **Windows 补 bash**：装 Git for Windows，并把 `C:\Program Files\Git\bin` 加进 PATH（或直接用 Git Bash 窗口）。
+
+### 逐项验证
+
+关掉终端重开，依次执行：
 
 ```bash
-lceda-pro doctor
+python --version              # 期望 Python 3.9 以上；若报错说明 PATH 没配好
+lceda-pro doctor              # 期望 "connected":true 与 "versionMatch":true
+python skill/scripts/preflight.py   # 期望四项全 OK
 ```
 
-预期返回 `"connected":true` 与 `"versionMatch":true`。
+三项都过再往下跑案例，否则会遇到看不懂的报错。
+
+> Windows 提示：`python` 若被「应用商店占位符」劫持（执行后无输出、退出码 9009），
+> 说明 PATH 里那个是空壳。到「设置 → 应用 → 应用执行别名」里关掉 `python.exe` 与 `python3.exe`，
+> 或把 Python 安装目录提到 PATH 前面。
 
 ### 运行命令
 
@@ -130,6 +145,13 @@ cd cases/c-converge && bash run-safety.sh           # 动作必定失败，2 轮
 `artifacts/`（BOM / 坐标 / Gerber）。工程本体在客户端工程列表中，名称形如 `preston-led-indicator-<序号>`。
 
 运行前需客户端**处于打开状态**（`lceda-pro doctor` 返回 `connected:true`）。
+
+**Windows 用户**：上面命令里的 `bash` 来自 Git for Windows。若终端里敲 `bash` 提示不认识，
+用完整路径代替即可：
+
+```powershell
+& "C:\Program Files\Git\bin\bash.exe" demo\run-all.sh
+```
 
 ## 已知局限
 
