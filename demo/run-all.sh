@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# 依次跑完三个案例，汇总判定。
+# 用法: bash demo/run-all.sh
+set -u
+cd "$(dirname "$0")/.."
+
+pass=0
+fail=0
+declare -a results
+
+run_case() {
+  local name="$1" dir="$2"
+  echo ""
+  echo "############################################################"
+  echo "# $name"
+  echo "############################################################"
+  if ( cd "$dir" && bash run.sh ); then
+    results+=("PASS  $name")
+    pass=$((pass + 1))
+  else
+    results+=("FAIL  $name")
+    fail=$((fail + 1))
+  fi
+}
+
+run_case "案例 A：从零生成一路 LED 指示电路" cases/a-coldstart
+run_case "案例 B：增量改版（锁定部分零改动）" cases/b-revise
+run_case "案例 C：DRC 闭环收敛" cases/c-converge
+
+echo ""
+echo "============================================================"
+echo "汇总"
+echo "============================================================"
+for r in "${results[@]}"; do echo "  $r"; done
+echo ""
+echo "通过 $pass / 失败 $fail"
+
+[ "$fail" -eq 0 ] || exit 1

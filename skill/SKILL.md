@@ -116,14 +116,26 @@ python scripts/converge.py --design design.json --report out/report.json
 2. **连线坐标必须精确到引脚端点**。接口不做吸附，导线从引脚上穿过不算连通。一律用 `getGeometry` 读实际坐标，不要按器件位置推算。
 3. **相邻两点必须水平或垂直**。斜线会被拒绝（`WIRE_GEOMETRY_INVALID`）；两引脚不共线时拆成水平段 + 垂直段。
 
+## PCB 阶段的两条规则
+
+1. **坐标单位是 0.1 mm，不是 mm**。器件 `getState_X` 与板框折线都用这个单位。按毫米余量画板框会让板框只有实际的 1/10 大，焊盘全落在板外，布线一条都布不通（作业日志会写 `Pin ... is outside the board outline`）。毫米要 ×10 再传。
+2. **不要手工挪器件，让板框去包住导入位置**。`pcb_PrimitiveComponent.modify` 改坐标后焊盘几何不跟着更新，DRC 会报「焊盘间距 0」。
+
+布线用作业模型，不要用同步接口：
+
+```js
+const jobId = (await eda.pcb_Document.startAutoRouting()).jobId;  // 轮询 getAutoJobStatus
+```
+
+`autoRouting()` 返回的 `success:true` 只表示作业跑完，**布通数要看 `successNetsCount`**。
+
 ## 已知限制
 
-- **PCB 自动布线尚不可用**：器件能导入 PCB、板框能生成、Gerber / BOM / 坐标文件能导出，但 `autoRouting` 实测布通率为 0，PCB DRC 会残留「板框到焊盘间距」与「未连接」两类报错。生成的 PCB 需人工布线。
 - **改版不会原地改写旧工程**：无头会话对已有工程的改动不落盘（`save()` 返回 true 但文件不变，跨会话重开新图元报 `PRIMITIVE_NOT_FOUND`）。改版产物是一个新工程，靠账本证明「锁定部分没动」。要真正的原地改写，得在 GUI 里人工打开并保存。
 - 只支持「器件 + 导线 + 网络名」，不支持电源符号、网络标签、层次图、总线。
-- 走线是简单两段折线（先水平后垂直），不避让器件。
+- 走线是简单两段折线（先水平后垂直），不避让器件；PCB 侧自动布局不稳定，已弃用，器件位置沿用导入时的排列。
 - 器件必须能在立创库按 C 编号查到，本地自定义器件不支持。
-- 板框是围绕器件的矩形，尺寸取自需求单的 `board` 字段，不支持异形板框。
+- 板框是围绕器件的矩形，尺寸取自需求单的 `board.marginX/marginY`（毫米），不支持异形板框。
 
 超出这些范围的请求，直接告诉用户「当前版本不支持」，不要尝试绕过或假装成功。
 

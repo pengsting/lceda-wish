@@ -137,12 +137,15 @@ def verify(design, result):
     pdrc = pcb.get("drc") or {}
     if not pcb.get("imported"):
         problems.append("原理图器件未导入 PCB")
+    if not pcb.get("zoomOk"):
+        problems.append("板框未被识别（zoomToBoardOutline 失败），布线无从谈起")
     if pdrc.get("count", -1) != 0:
-        warnings.append(f"PCB DRC 未清零：{pdrc.get('count')} 条（自动布线未达可用状态）")
+        problems.append(f"PCB DRC 未清零：{pdrc.get('count')} 条 "
+                        f"{json.dumps(pdrc.get('byType') or {}, ensure_ascii=False)}")
     routing = pcb.get("routing") or {}
     if routing.get("successNetsCount", 0) < routing.get("totalNetsCount", 0):
         failed = routing.get("failedNets") or []
-        warnings.append(
+        problems.append(
             f"自动布线未完成：成功 {routing.get('successNetsCount', 0)} 条 / "
             f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
         )

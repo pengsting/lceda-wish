@@ -46,11 +46,10 @@
 | 能力 | 状态 |
 |---|---|
 | 需求单 → 原理图 + 网表 + DRC 0 报错 | 通 |
-| 器件导入 PCB、画板框、导出 BOM / 坐标 / Gerber | 通 |
+| 器件导入 PCB、画板框、自动布线、PCB DRC 归零 | 通（2/2、4/4 布通，0 条报错） |
+| 导出 BOM / 坐标 / Gerber | 通 |
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
 | DRC 闭环收敛：定位 → 修复 → 重跑 → 止损 | 通（原理图，实测 1 轮归零） |
-| 自动布线 | **未通**，`success:true` 但 0 条布通 |
-| PCB DRC 归零 | **未通**，随附 2 条板框相关报错 |
 | 原地改版（同一工程内改） | **做不到**，见落盘限制 |
 | ERC 单列检查 | 未开始 |
 
@@ -64,8 +63,8 @@ lceda-wish/
 ├── ACCEPTANCE.md          目标验收表（量化指标）
 ├── docs/
 │   ├── research-notes/    实测记录与踩坑
-│   ├── design-contract.md 约束账本格式规范（待写）
-│   ├── error-playbook.md  修复策略库（待写）
+│   ├── design-contract.md 约束账本格式规范
+│   ├── error-playbook.md  修复策略库（已迁至 skill/references）
 │   └── convergence.md     收敛判据与止损规则（待写）
 ├── skill/
 │   ├── SKILL.md           给 AI 的作业指导书
@@ -109,31 +108,29 @@ lceda-pro doctor
 每个案例都是「固定输入 → 脚本执行 → 断言校验」，**不需要大模型 API Key** 即可复现。
 
 ```bash
-# 案例 A：从零生成一路 LED 指示电路（原理图 + PCB + 制造文件）
-cd cases/a-coldstart && bash run.sh
+# 一次跑完三个案例，最后打印汇总
+bash demo/run-all.sh
 
-# 案例 B：在基线之上追加第二路，验证锁定部分零改动
-cd cases/b-revise && bash run.sh
-
-# 案例 C：故意留一段悬空导线，收敛到 DRC 归零
-cd cases/c-converge && bash run.sh
+# 也可以单独跑
+cd cases/a-coldstart && bash run.sh   # 从零生成：原理图 + PCB + 制造文件
+cd cases/b-revise   && bash run.sh   # 增量改版：锁定部分零改动
+cd cases/c-converge && bash run.sh   # 闭环收敛：1 条报错 -> 0 条
 
 # 反向验证：限制 0 轮，必须报 FAIL 而不是谎报通过
 cd cases/c-converge && bash run.sh --max-rounds 0
 ```
 
-两条命令的最后一行都是 `=== 判定: PASS ===`（或 FAIL 加具体原因），退出码 0 / 1。
+每个案例的最后一行是 `=== 判定: PASS ===`（或 FAIL 加具体原因），退出码 0 / 1。
 
 生成物落在各自的 `out/` 目录：`report.json`（完整结果）、`ledger.*.json`（约束账本）、
 `artifacts/`（BOM / 坐标 / Gerber）。工程本体在客户端工程列表中，名称形如 `preston-led-indicator-<序号>`。
 
-运行案例 B 前需要客户端**处于打开状态**（`lceda-pro doctor` 返回 `connected:true`）。
+运行前需客户端**处于打开状态**（`lceda-pro doctor` 返回 `connected:true`）。
 
 ## 已知局限
 
 **能力边界**
 
-- 自动布线未打通：`autoRouting()` 返回 `success:true`，实际 0 条布通，PCB DRC 随附 2 条板框相关报错。这两项**不计入生成判定**，只如实提示。
 - 只支持「器件 + 导线 + 网络名」。不支持电源符号、网络标签、层次图、总线、异形板框。
 - 器件必须能按立创编号查到；本地自定义器件不支持。
 

@@ -213,16 +213,19 @@ function readBBox() {
 var b0 = await readBBox();
 if (!isFinite(b0.minX)) fail('frame', '未读到 PCB 器件坐标');
 
-var bw = (DESIGN.board && DESIGN.board.width) || 40;
-var bh = (DESIGN.board && DESIGN.board.height) || 30;
-var cx = (b0.minX + b0.maxX) / 2;
-var cy = (b0.minY + b0.maxY) / 2;
-var fx1 = cx - bw / 2;
-var fx2 = cx + bw / 2;
-var fy1 = cy - bh / 2;
-var fy2 = cy + bh / 2;
-out.pcb.componentBBox = [b0.minX, b0.minY, b0.maxX, b0.maxY];
-out.pcb.frameRect = [fx1, fy1, fx2, fy2];
+// 板框直接把导入时的实际布局包住，留足余量；不再手工挪器件
+// 单位坑：PCB 源数据坐标是 0.1mm，不是 mm（布线作业日志里 pin center 用 µm 可反推，
+// 器件 71.929 对应焊盘中心 7192.9µm）。所以毫米余量必须 ×10 再画，
+// 否则板框只有实际的 1/10 大，焊盘全落在板外，布线一条都布不通。
+var UNIT = 10;
+var mx = ((DESIGN.board && DESIGN.board.marginX) || 15) * UNIT;
+var my = ((DESIGN.board && DESIGN.board.marginY) || 15) * UNIT;
+var fx1 = b0.minX - mx;
+var fx2 = b0.maxX + mx;
+var fy1 = b0.minY - my;
+var fy2 = b0.maxY + my;
+out.pcb.componentBBox = [b0.minX / UNIT, b0.minY / UNIT, b0.maxX / UNIT, b0.maxY / UNIT];
+out.pcb.frameRect = [fx1 / UNIT, fy1 / UNIT, fx2 / UNIT, fy2 / UNIT];
 
 var poly = eda.pcb_MathPolygon.createPolygon(
   [fx1, fy1, 'L', fx2, fy1, fx2, fy2, fx1, fy2, fx1, fy1]
@@ -230,34 +233,68 @@ var poly = eda.pcb_MathPolygon.createPolygon(
 var frame = await eda.pcb_PrimitivePolyline.create('', 11, poly, 0.15, false);
 out.pcb.frameId = frame && typeof frame.getState_PrimitiveId === 'function'
   ? frame.getState_PrimitiveId() : null;
-await delay(1200, 'frame-done');
-
-var comps2 = await eda.pcb_PrimitiveComponent.getAll();
-var list2 = Array.isArray(comps2) ? comps2 : [];
-var n2 = list2.length;
-for (var pi = 0; pi < n2; pi++) {
-  var tid2 = typeof list2[pi].getState_PrimitiveId === 'function'
-    ? list2[pi].getState_PrimitiveId() : null;
-  if (!tid2) continue;
-  var px2 = fx1 + (bw * (pi + 1)) / (n2 + 1);
-  try {
-    await eda.pcb_PrimitiveComponent.modify(tid2, { x: px2, y: cy, rotation: 0 });
-  } catch (e) {
-    out.pcb.placeErr = String(e && e.message);
-  }
-}
-await delay(1200, 'pcb-place');
+await delay(1500, 'frame-done');
 
 var b1 = await readBBox();
 out.pcb.componentBBoxAfter = [b1.minX, b1.minY, b1.maxX, b1.maxY];
 
-out.pcb.routing = await eda.pcb_Document.autoRouting();
-await delay(1000, 'route-done');
+// 板框是否真被识别为板框：能缩放过去才算
+try { out.pcb.zoomOk = await eda.pcb_Document.zoomToBoardOutline(); }
+catch (e) { out.pcb.zoomErr = String(e && e.message); }
+await delay(800, 'zoom');
+
+// 同步 autoRouting 会立刻返回 success:true 却一条都不布；改用作业模型并轮询
+var jobId = null;
+try {
+  var job = await eda.pcb_Document.startAutoRouting();
+  jobId = (job && job.jobId) || (job && job.value && job.value.jobId) ||
+          (typeof job === 'string' ? job : null);
+  out.pcb.jobRaw = job;
+} catch (e) { out.pcb.jobErr = String(e && e.message); }
+
+if (jobId) {
+  var terminal = /finish|success|done|complet|fail|error|cancel/i;
+  for (var w = 0; w < 120; w++) {
+    await delay(1000, 'job');
+    var st = await eda.pcb_Document.getAutoJobStatus(jobId);
+    out.pcb.jobStatus = st;
+    var s = String((st && (st.status || st.state)) || '');
+    if (terminal.test(s)) break;
+  }
+  try { out.pcb.jobLog = await eda.pcb_Document.getAutoJobLog(jobId); }
+  catch (e) { out.pcb.jobLogErr = String(e && e.message); }
+} else {
+  out.pcb.routing = await eda.pcb_Document.autoRouting();
+  await delay(1000, 'route-done');
+}
 
 var pErr = await eda.pcb_Drc.check(true, false, true);
 var pArr = Array.isArray(pErr) ? pErr : [];
 out.pcb.drc.count = pArr.length;
 out.pcb.drc.items = pArr.slice(0, 10);
+
+// 以 DRC 的连接类报错反推布通情况，比引擎自报的数字可信
+var netNames = {};
+for (var wn = 0; wn < (DESIGN.wires || []).length; wn++) netNames[DESIGN.wires[wn].net] = true;
+var allNets = Object.keys(netNames);
+var failed = {};
+for (var ge = 0; ge < pArr.length; ge++) {
+  if (String(pArr[ge].name || '').indexOf('Connection') < 0) continue;
+  var subs = pArr[ge].list || [];
+  for (var gi = 0; gi < subs.length; gi++) {
+    var inner = subs[gi].list || [];
+    if (inner.length) failed[subs[gi].name] = inner.length;
+  }
+}
+var failedList = Object.keys(failed);
+out.pcb.routing = {
+  engine: jobId ? 'job' : 'sync',
+  jobId: jobId,
+  totalNetsCount: allNets.length,
+  successNetsCount: allNets.length - failedList.length,
+  failedNets: failedList,
+  success: failedList.length === 0
+};
 
 try {
   var bom = await eda.pcb_ManufactureData.getBomFile('bom');
