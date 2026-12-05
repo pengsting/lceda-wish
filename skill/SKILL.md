@@ -1,11 +1,11 @@
 ---
 name: lceda-wish
-description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，并校验网表与 DRC。当用户要求画电路板、生成原理图、导出网表，或检查已有工程的 DRC 时使用。
+description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，做增量改版与 DRC 闭环收敛。当用户要求画电路板、生成原理图、导出网表、在已有设计上追加功能，或检查并修掉 DRC 报错时使用。
 ---
 
 # lceda-wish 使用说明
 
-用一句需求描述生成嘉立创EDA专业版工程。当前覆盖**原理图阶段**：器件放置、电气连接、网表导出、DRC 验证。
+用一句需求描述生成嘉立创EDA专业版工程。当前覆盖：**原理图生成（器件 + 导线 + 网表）、PCB 导入与制造文件导出、增量改版、DRC 闭环收敛**。
 
 ## 前置条件
 
@@ -76,6 +76,28 @@ python scripts/revise.py --base base.json --revise revise.json --out out
 判定规则（全部机器可判）：锁定器件的 `(Unique ID, 立创编号, x, y)` 四项逐字不变；锁定网络引脚集合不变；「被改动」「被删除」必须为空；新增至少一项。
 
 **这条是硬规矩**：用户要求改动已锁定的部分时，先解释「改这个会动到已确认的结构」，取得明确同意后再写进 `unlockComponents` / `unlockNets`。不要为了让脚本通过而偷偷解锁。
+
+## 闭环收敛
+
+用户说「把报错修掉」「跑到 DRC 干净」时用收敛器，不要手工一条条试。
+
+```bash
+python scripts/converge.py --design design.json --report out/report.json
+```
+
+需求单里可用 `faults` 描述已知问题（例如故意保留的一段悬空线），收敛器会先建出带问题的图，再按策略库修：
+
+```json
+"faults": [ { "fromPin": "R1.1", "dx": 0, "dy": -40, "net": "FAULT_STUB" } ]
+```
+
+三层判定，缺一不可：
+
+1. DRC 条目数 = 0（逐条数，**不用布尔返回值**——严格模式下 warning 也会让它变 false）
+2. 网表引脚集合与需求单一致（防「给悬空线起了已有网络名」导致的静默并网）
+3. 轮次 ≤ 上限且有改善（`--max-rounds`，默认 5；同策略连续 2 轮无改善即止损）
+
+策略库在 `references/error-playbook.md`。**表里没有的规则一律停手报 no-strategy**，不要猜着修，也不要为了让判定通过去改需求单。
 
 ## 工程命名
 

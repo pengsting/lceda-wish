@@ -1,0 +1,146 @@
+var PHASE = '__PHASE__';
+var DESIGN = __DESIGN_JSON__;
+
+var out = {
+  phase: PHASE,
+  components: [],
+  wires: [],
+  faults: [],
+  ops: [],
+  drc: { count: 0, byType: {}, items: [] },
+  netlist: ''
+};
+
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
+function delay(ms, tag) {
+  return new Promise(function (r) { eda.sys_Timer.setTimeoutTimer(tag + Math.random(), ms, r); });
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(1500, 'init');
+
+var boards = [], board = null;
+for (var t = 0; t < 12; t++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  boards = Array.isArray(got) ? got : [];
+  for (var i = 0; i < boards.length; i++) {
+    if (boards[i].schematic && boards[i].pcb) { board = boards[i]; break; }
+  }
+  if (board) break;
+  await delay(1000, 'board-wait');
+}
+if (!board) fail('board', '工程内没有完整板子');
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var j = 0; j < pages.length; j++) {
+  if (pages[j].parentSchematicUuid === board.schematic.uuid) { page = pages[j]; break; }
+}
+if (!page) fail('page', '原理图没有图页');
+
+var ID = {
+  projectId: board.parentProjectUuid,
+  schematicName: board.schematic.name,
+  pageName: page.name
+};
+
+if (PHASE === 'build') {
+  var pinMap = {};
+  for (var k = 0; k < DESIGN.components.length; k++) {
+    var c = DESIGN.components[k];
+    var dev = await eda.lib_Device.getByLcscIds(c.lcsc);
+    if (!dev) fail('lcsc', c.lcsc + ' 查不到器件');
+    var placed = await eda.sch_SourcePrimitiveComponent.add({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      libraryUuid: dev.libraryUuid, name: dev.name, x: c.x, y: c.y, designator: c.designator
+    });
+    if (!placed || !placed.ok) fail('place ' + c.designator, JSON.stringify(placed && placed.error));
+
+    var geo = await eda.sch_SourcePin.getGeometry({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      primitiveId: placed.value.primitiveId
+    });
+    if (!geo || !geo.ok) fail('pins ' + c.designator, JSON.stringify(geo && geo.error));
+    for (var m = 0; m < (geo.value || []).length; m++) {
+      pinMap[c.designator + '.' + geo.value[m].pinNumber] =
+        { x: geo.value[m].x, y: geo.value[m].y };
+    }
+    out.components.push({ designator: c.designator, primitiveId: placed.value.primitiveId });
+  }
+
+  function seg(pa, pb) {
+    if (pa.x === pb.x || pa.y === pb.y) return [pa.x, pa.y, pb.x, pb.y];
+    return [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+  }
+
+  for (var n = 0; n < (DESIGN.wires || []).length; n++) {
+    var w = DESIGN.wires[n];
+    var pa = pinMap[w.pins[0]], pb = pinMap[w.pins[1]];
+    if (!pa) fail('wire ' + w.net, '找不到引脚 ' + w.pins[0]);
+    if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
+    var wr = await eda.sch_SourcePrimitiveWire.add({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      line: seg(pa, pb), net: w.net
+    });
+    if (!wr || !wr.ok) fail('wire ' + w.net, JSON.stringify(wr && wr.error));
+    out.wires.push({ net: w.net, primitiveId: wr.value.primitiveId });
+  }
+
+  // 故意注入的故障：从引脚引出一段悬空线，模拟常见的"画了线没接上"
+  for (var f = 0; f < (DESIGN.faults || []).length; f++) {
+    var ft = DESIGN.faults[f];
+    var pf = pinMap[ft.fromPin];
+    if (!pf) fail('fault', '找不到引脚 ' + ft.fromPin);
+    var dx = (ft.dx === undefined || ft.dx === null) ? 30 : ft.dx;
+    var dy = (ft.dy === undefined || ft.dy === null) ? 0 : ft.dy;
+    var fr = await eda.sch_SourcePrimitiveWire.add({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      line: [pf.x, pf.y, pf.x + dx, pf.y + dy], net: ft.net
+    });
+    if (!fr || !fr.ok) fail('fault', JSON.stringify(fr && fr.error));
+    out.faults.push({ primitiveId: fr.value.primitiveId, net: ft.net });
+  }
+}
+
+if (PHASE === 'fix') {
+  for (var o = 0; o < (DESIGN.ops || []).length; o++) {
+    var op = DESIGN.ops[o];
+    var rec = { action: op.action, primitiveId: op.primitiveId };
+    try {
+      if (op.action === 'removeWire') {
+        var rm = await eda.sch_SourcePrimitiveWire.remove({
+          projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+          primitiveId: op.primitiveId
+        });
+        rec.ok = !!(rm && rm.ok);
+        rec.err = rm && rm.error;
+      } else {
+        rec.ok = false;
+        rec.err = { code: 'UNSUPPORTED_ACTION' };
+      }
+    } catch (e) {
+      rec.ok = false;
+      rec.err = String(e && e.message);
+    }
+    out.ops.push(rec);
+  }
+}
+
+var tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (!tab) fail('openSch', '打开原理图失败');
+await eda.dmt_EditorControl.waitForDocumentReady(tab);
+await eda.sch_Document.waitForAllDocsConsistent();
+
+var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+out.netlist = nf ? String((await nf.text()) || '') : '';
+
+var e = await eda.sch_Drc.check(true, false, true);
+var arr = Array.isArray(e) ? e : [];
+out.drc.count = arr.length;
+for (var q = 0; q < arr.length; q++) {
+  var tn = arr[q].type || 'unknown';
+  out.drc.byType[tn] = (out.drc.byType[tn] || 0) + 1;
+}
+out.drc.items = arr.slice(0, 30);
+
+return JSON.stringify(out);

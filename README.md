@@ -48,10 +48,11 @@
 | 需求单 → 原理图 + 网表 + DRC 0 报错 | 通 |
 | 器件导入 PCB、画板框、导出 BOM / 坐标 / Gerber | 通 |
 | 增量改版：账本锁定 + 语义比对 + 越权拦截 | 通 |
+| DRC 闭环收敛：定位 → 修复 → 重跑 → 止损 | 通（原理图，实测 1 轮归零） |
 | 自动布线 | **未通**，`success:true` 但 0 条布通 |
 | PCB DRC 归零 | **未通**，随附 2 条板框相关报错 |
 | 原地改版（同一工程内改） | **做不到**，见落盘限制 |
-| 闭环收敛器（报错→修复→重跑） | 未开始 |
+| ERC 单列检查 | 未开始 |
 
 进度与踩坑记录见 [`docs/research-notes/`](docs/research-notes/)。
 
@@ -68,15 +69,19 @@ lceda-wish/
 │   └── convergence.md     收敛判据与止损规则（待写）
 ├── skill/
 │   ├── SKILL.md           给 AI 的作业指导书
+│   ├── references/
+│   │   └── error-playbook.md  规则码 → 修复动作
 │   └── scripts/
 │       ├── preflight.py   环境自检
 │       ├── lceda_cli.py   CLI 封装
 │       ├── gen.py         生成 + 网表断言 + 账本
 │       ├── revise.py      改版编排 + 锁定校验
+│       ├── converge.py    闭环收敛 + 止损
 │       └── js/            在 EDA 内执行的脚本模板
 ├── cases/
 │   ├── a-coldstart/       从零生成一路 LED 指示电路
-│   └── b-revise/          基线之上追加第二路，锁定部分零改动
+│   ├── b-revise/          基线之上追加第二路，锁定部分零改动
+│   └── c-converge/        带悬空导线，收敛到 DRC 归零
 └── demo/                  演示脚本
 ```
 
@@ -109,6 +114,12 @@ cd cases/a-coldstart && bash run.sh
 
 # 案例 B：在基线之上追加第二路，验证锁定部分零改动
 cd cases/b-revise && bash run.sh
+
+# 案例 C：故意留一段悬空导线，收敛到 DRC 归零
+cd cases/c-converge && bash run.sh
+
+# 反向验证：限制 0 轮，必须报 FAIL 而不是谎报通过
+cd cases/c-converge && bash run.sh --max-rounds 0
 ```
 
 两条命令的最后一行都是 `=== 判定: PASS ===`（或 FAIL 加具体原因），退出码 0 / 1。
