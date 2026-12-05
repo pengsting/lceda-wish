@@ -116,10 +116,15 @@ def open_session(path=None, headless=True, timeout=240):
 
 
 def invoke(session, code_file, args=None, timeout=600):
-    cmd = ["invoke", "--session", session, "--code-file", code_file]
+    cmd = [
+        "invoke",
+        "--session", session,
+        "--code-file", code_file,
+        "--timeout", str(int(timeout * 1000)),
+    ]
     if args is not None:
         cmd += ["--args", json.dumps(args, ensure_ascii=False)]
-    p = run(cmd, timeout=timeout)
+    p = run(cmd, timeout=timeout + 30)
     if not p.get("ok"):
         raise CliError(f"invoke 失败: {json.dumps(p.get('error'), ensure_ascii=False)}")
     value = p.get("value")

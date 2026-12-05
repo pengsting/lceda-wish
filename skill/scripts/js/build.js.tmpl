@@ -2,184 +2,98 @@ var DESIGN = __DESIGN_JSON__;
 
 var out = {
   projectUuid: null,
-  projectName: null,
   boardName: null,
   schematicName: null,
   pageName: null,
+  pcbName: null,
   components: [],
   wires: [],
   netlist: '',
-  drc: { count: 0, byType: {}, items: [] }
+  drc: { count: 0, byType: {}, items: [] },
+  pcb: { imported: false, layout: null, frameRect: null, routing: null, drc: { count: 0, items: [] } },
+  artifacts: {}
 };
 
-function fail(step, detail) {
-  throw new Error('[' + step + '] ' + detail);
-}
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
 
-function pickPage(schematics, pages, boardName) {
-  var sch = null;
-  for (var i = 0; i < schematics.length; i++) {
-    if (schematics[i].parentBoardName === boardName) { sch = schematics[i]; break; }
-  }
-  if (!sch) return null;
-  var page = null;
-  for (var j = 0; j < pages.length; j++) {
-    if (pages[j].parentSchematicUuid === sch.uuid) { page = pages[j]; break; }
-  }
-  if (!page) return null;
-  return { schematic: sch, page: page };
-}
-
-function pathBetween(a, b) {
-  if (a.x === b.x) return [a.x, a.y, b.x, b.y];
-  if (a.y === b.y) return [a.x, a.y, b.x, b.y];
-  return [a.x, a.y, b.x, a.y, b.x, b.y];
-}
-
-async function dedupeSchematicNames(schs, pgs, boardName) {
-  var onBoard = [];
-  for (var i = 0; i < schs.length; i++) {
-    if (schs[i].parentBoardName === boardName) onBoard.push(schs[i]);
-  }
-  var seen = {};
-  var renamed = [];
-  for (var j = 0; j < onBoard.length; j++) {
-    var nm = onBoard[j].name || '';
-    if (!seen[nm]) { seen[nm] = true; continue; }
-    var newName = nm + '_dup' + (j + 1);
-    var pg = null;
-    for (var k = 0; k < pgs.length; k++) {
-      if (pgs[k].parentSchematicUuid === onBoard[j].uuid) { pg = pgs[k]; break; }
-    }
-    if (!pg) continue;
-    var tid = await eda.dmt_EditorControl.openDocument(pg.uuid);
-    if (!tid) continue;
-    await eda.dmt_EditorControl.waitForDocumentReady(tid);
-    var ok = await eda.dmt_Schematic.modifySchematicName(onBoard[j].uuid, newName);
-    renamed.push({ from: nm, to: newName, uuid: onBoard[j].uuid, ok: ok });
-  }
-  if (renamed.length) {
-    await new Promise(function (resolve) {
-      eda.sys_Timer.setTimeoutTimer('dedupe-wait-' + Math.random(), 1500, resolve);
-    });
-    await eda.dmt_Project.waitForReady();
-  }
-  return renamed;
-}
-
-var stamp = Date.now();
-var projName = 'gen-' + stamp;
-out.projectName = DESIGN.title || ('生成工程_' + stamp);
-
-var projUuid = await eda.dmt_Project.createProject(
-  out.projectName, projName, undefined, undefined, DESIGN.description || ''
-);
-if (!projUuid) fail('createProject', '返回 undefined');
-out.projectUuid = projUuid;
-
-var opened = await eda.dmt_Project.openProject(projUuid);
-if (!opened) fail('openProject', '返回 false');
-await eda.dmt_Project.waitForReady();
-
-var cur = await eda.dmt_Project.getCurrentProjectInfo();
-if (!cur || cur.uuid !== projUuid) {
-  fail('openProject', '当前工程不是新建工程，实际为 ' + JSON.stringify(cur && cur.uuid));
-}
-
-function firstBoardName(schs) {
-  for (var i = 0; i < schs.length; i++) {
-    if (schs[i].parentBoardName) return schs[i].parentBoardName;
-  }
-  return null;
-}
-
-function delayMs(ms, tag) {
-  return new Promise(function (resolve) {
-    eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, resolve);
+function delay(ms, tag) {
+  return new Promise(function (r) {
+    eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, r);
   });
 }
 
-var schematics = [];
-var pages = [];
-var targetBoard = null;
-var located = null;
-var renamedAll = [];
-var locateTries = [];
+async function fileToB64(file) {
+  var buf = await file.arrayBuffer();
+  var bytes = new Uint8Array(buf);
+  var bin = '';
+  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
 
-for (var attempt = 0; attempt < 5; attempt++) {
-  schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
-  pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+await eda.dmt_Project.waitForReady();
+await delay(2000, 'init');
 
-  if (!targetBoard) {
-    targetBoard = firstBoardName(schematics);
-    if (!targetBoard) {
-      var createdBoard = await eda.dmt_Board.createBoard();
-      if (!createdBoard) fail('createBoard', '返回 undefined');
-      await eda.dmt_Project.waitForReady();
-      await delayMs(900, 'board-wait');
-      continue;
+var boards = [];
+for (var attempt = 0; attempt < 8; attempt++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(got) && got.length) {
+    boards = got;
+    var complete = null;
+    for (var cb = 0; cb < got.length; cb++) {
+      if (got[cb].schematic && got[cb].pcb) { complete = got[cb]; break; }
     }
+    if (complete) break;
   }
-
-  var rn = await dedupeSchematicNames(schematics, pages, targetBoard);
-  if (rn.length) {
-    renamedAll = renamedAll.concat(rn);
-    continue;
-  }
-
-  located = pickPage(schematics, pages, targetBoard);
-  if (located) break;
-
-  locateTries.push('第' + (attempt + 1) + '次读到图页 ' + pages.length + ' 个');
-  await delayMs(900, 'locate-retry');
+  await delay(1000, 'board-wait');
 }
 
-if (!targetBoard) fail('locate', '工程内没有可用的板子；' + locateTries.join(' | '));
-out.boardName = targetBoard;
-out.renamed = renamedAll;
-
-var schSummary = [];
-var nameCount = {};
-var seenUuid = {};
-for (var s = 0; s < schematics.length; s++) {
-  var su = schematics[s].uuid;
-  if (su && seenUuid[su]) continue;
-  if (su) seenUuid[su] = true;
-  schSummary.push((schematics[s].name || '?') + '@' +
-    (schematics[s].parentBoardName || 'none') + '#' + (su ? su.slice(0, 8) : '-'));
-  if (schematics[s].parentBoardName === targetBoard) {
-    var key = schematics[s].name || '?';
-    nameCount[key] = (nameCount[key] || 0) + 1;
-  }
+if (!boards.length) {
+  var createdBoard = await eda.dmt_Board.createBoard();
+  if (!createdBoard) fail('board', '工程内没有板子，且自动创建失败');
+  await eda.dmt_Project.waitForReady();
+  await delay(2000, 'board-created');
+  var again = await eda.dmt_Board.getAllBoardsInfo();
+  boards = Array.isArray(again) ? again : [];
 }
 
-if (!located) {
-  var pageSummary = [];
-  for (var pp = 0; pp < pages.length; pp++) {
-    pageSummary.push((pages[pp].name || '?') + '@' + (pages[pp].parentSchematicUuid || 'none'));
+var board = null;
+for (var bi = 0; bi < boards.length; bi++) {
+  if (boards[bi].schematic && boards[bi].pcb) { board = boards[bi]; break; }
+}
+if (!board) {
+  var diag = [];
+  for (var dj = 0; dj < boards.length; dj++) {
+    diag.push((boards[dj].name || '?') +
+      '[sch:' + (boards[dj].schematic ? boards[dj].schematic.name : '-') +
+      ',pcb:' + (boards[dj].pcb ? boards[dj].pcb.name : '-') + ']');
   }
-  fail('locate', '重试 5 次仍未定位到板属图页；' + locateTries.join(' | ') +
-    '；原理图 ' + schSummary.join(', ') + '；图页 ' + pageSummary.join(', '));
+  fail('board', '没有同时关联原理图与 PCB 的板子；现有 ' + (diag.join(', ') || '无'));
 }
-if (nameCount[located.schematic.name] > 1) {
-  fail('locate', '原理图名称仍重复 ' + located.schematic.name + ' 共 ' +
-    nameCount[located.schematic.name] + ' 个；改名记录 ' + JSON.stringify(renamedAll) +
-    '；现有 ' + schSummary.join(', '));
+
+out.boardName = board.name;
+out.schematicName = board.schematic.name;
+out.pcbName = board.pcb.name;
+out.projectUuid = board.parentProjectUuid;
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var i = 0; i < pages.length; i++) {
+  if (pages[i].parentSchematicUuid === board.schematic.uuid) { page = pages[i]; break; }
 }
+if (!page) fail('page', '原理图没有图页');
+out.pageName = page.name;
 
 var ID = {
-  projectId: projUuid,
-  schematicName: located.schematic.name,
-  pageName: located.page.name
+  projectId: out.projectUuid,
+  schematicName: out.schematicName,
+  pageName: out.pageName
 };
-out.schematicName = ID.schematicName;
-out.pageName = ID.pageName;
 
 var pinMap = {};
 for (var k = 0; k < DESIGN.components.length; k++) {
   var c = DESIGN.components[k];
   var dev = await eda.lib_Device.getByLcscIds(c.lcsc);
-  if (!dev) fail('getByLcscIds', c.lcsc + ' 查不到器件，请确认立创编号');
+  if (!dev) fail('lcsc', c.lcsc + ' 查不到器件');
 
   var placed = await eda.sch_SourcePrimitiveComponent.add({
     projectId: ID.projectId,
@@ -191,18 +105,11 @@ for (var k = 0; k < DESIGN.components.length; k++) {
     y: c.y,
     designator: c.designator
   });
-  if (!placed || !placed.ok) {
-    fail('place ' + c.designator,
-      JSON.stringify(placed && placed.error) +
-      ' | 工程内原理图: ' + schSummary.join(', ') +
-      ' | 本次使用: ' + ID.schematicName);
-  }
+  if (!placed || !placed.ok) fail('place ' + c.designator, JSON.stringify(placed && placed.error));
+
   var pid = placed.value.primitiveId;
   out.components.push({
-    designator: c.designator,
-    lcsc: c.lcsc,
-    name: dev.name,
-    primitiveId: pid
+    designator: c.designator, lcsc: c.lcsc, name: dev.name, primitiveId: pid
   });
 
   var geo = await eda.sch_SourcePin.getGeometry({
@@ -211,16 +118,10 @@ for (var k = 0; k < DESIGN.components.length; k++) {
     pageName: ID.pageName,
     primitiveId: pid
   });
-  if (!geo || !geo.ok) {
-    fail('getGeometry ' + c.designator, JSON.stringify(geo && geo.error));
-  }
+  if (!geo || !geo.ok) fail('pins ' + c.designator, JSON.stringify(geo && geo.error));
   var pins = geo.value || [];
   for (var m = 0; m < pins.length; m++) {
-    pinMap[c.designator + '.' + pins[m].pinNumber] = {
-      x: pins[m].x,
-      y: pins[m].y,
-      name: pins[m].pinName
-    };
+    pinMap[c.designator + '.' + pins[m].pinNumber] = { x: pins[m].x, y: pins[m].y };
   }
 }
 
@@ -231,36 +132,127 @@ for (var n = 0; n < DESIGN.wires.length; n++) {
   if (!pa) fail('wire ' + w.net, '找不到引脚 ' + w.pins[0]);
   if (!pb) fail('wire ' + w.net, '找不到引脚 ' + w.pins[1]);
 
-  var line = pathBetween(pa, pb);
-  var res = await eda.sch_SourcePrimitiveWire.add({
+  var line;
+  if (pa.x === pb.x || pa.y === pb.y) line = [pa.x, pa.y, pb.x, pb.y];
+  else line = [pa.x, pa.y, pb.x, pa.y, pb.x, pb.y];
+
+  var wr = await eda.sch_SourcePrimitiveWire.add({
     projectId: ID.projectId,
     schematicName: ID.schematicName,
     pageName: ID.pageName,
     line: line,
     net: w.net
   });
-  if (!res || !res.ok) {
-    fail('wire ' + w.net, JSON.stringify(res && res.error));
-  }
-  out.wires.push({ net: w.net, primitiveId: res.value.primitiveId, line: line });
+  if (!wr || !wr.ok) fail('wire ' + w.net, JSON.stringify(wr && wr.error));
+  out.wires.push({ net: w.net, primitiveId: wr.value.primitiveId, line: line });
 }
 
-var tabId = await eda.dmt_EditorControl.openDocument(located.page.uuid);
-if (!tabId) fail('openDocument', '返回 undefined');
-await eda.dmt_EditorControl.waitForDocumentReady(tabId);
+var schTab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (!schTab) fail('openSch', '打开原理图失败');
+await eda.dmt_EditorControl.waitForDocumentReady(schTab);
 await eda.sch_Document.waitForAllDocsConsistent();
 
 var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
-if (!nf) fail('getNetlistFile', '返回 undefined，文档可能未激活');
+if (!nf) fail('netlist', '返回 undefined，原理图可能未激活');
 out.netlist = String((await nf.text()) || '');
 
-var errs = await eda.sch_Drc.check(true, false, true);
-var arr = Array.isArray(errs) ? errs : [];
-out.drc.count = arr.length;
-for (var q = 0; q < arr.length; q++) {
-  var t = arr[q].type || 'unknown';
-  out.drc.byType[t] = (out.drc.byType[t] || 0) + 1;
+var sErr = await eda.sch_Drc.check(true, false, true);
+var sArr = Array.isArray(sErr) ? sErr : [];
+out.drc.count = sArr.length;
+for (var q = 0; q < sArr.length; q++) {
+  var tname = sArr[q].type || 'unknown';
+  out.drc.byType[tname] = (out.drc.byType[tname] || 0) + 1;
 }
-out.drc.items = arr.slice(0, 20);
+out.drc.items = sArr.slice(0, 20);
+
+var pcbTab = await eda.dmt_EditorControl.openDocument(board.pcb.uuid);
+if (!pcbTab) fail('openPcb', '打开 PCB 失败');
+await eda.dmt_EditorControl.waitForDocumentReady(pcbTab);
+await delay(800, 'pcb-open');
+
+out.pcb.imported = !!(await eda.pcb_Document.importChanges(undefined, true));
+await delay(2000, 'pcb-import');
+
+function readBBox() {
+  return eda.pcb_PrimitiveComponent.getAll().then(function (comps) {
+    var list = Array.isArray(comps) ? comps : [];
+    var b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+    for (var r = 0; r < list.length; r++) {
+      var px = typeof list[r].getState_X === 'function' ? list[r].getState_X() : null;
+      var py = typeof list[r].getState_Y === 'function' ? list[r].getState_Y() : null;
+      if (typeof px === 'number' && typeof py === 'number') {
+        if (px < b.minX) b.minX = px;
+        if (px > b.maxX) b.maxX = px;
+        if (py < b.minY) b.minY = py;
+        if (py > b.maxY) b.maxY = py;
+      }
+    }
+    return b;
+  });
+}
+
+var b0 = await readBBox();
+if (!isFinite(b0.minX)) fail('frame', '未读到 PCB 器件坐标');
+
+var bw = (DESIGN.board && DESIGN.board.width) || 40;
+var bh = (DESIGN.board && DESIGN.board.height) || 30;
+var cx = (b0.minX + b0.maxX) / 2;
+var cy = (b0.minY + b0.maxY) / 2;
+var fx1 = cx - bw / 2;
+var fx2 = cx + bw / 2;
+var fy1 = cy - bh / 2;
+var fy2 = cy + bh / 2;
+out.pcb.componentBBox = [b0.minX, b0.minY, b0.maxX, b0.maxY];
+out.pcb.frameRect = [fx1, fy1, fx2, fy2];
+
+var poly = eda.pcb_MathPolygon.createPolygon(
+  [fx1, fy1, 'L', fx2, fy1, fx2, fy2, fx1, fy2, fx1, fy1]
+);
+var frame = await eda.pcb_PrimitivePolyline.create('', 11, poly, 0.15, false);
+out.pcb.frameId = frame && typeof frame.getState_PrimitiveId === 'function'
+  ? frame.getState_PrimitiveId() : null;
+await delay(1200, 'frame-done');
+
+var comps2 = await eda.pcb_PrimitiveComponent.getAll();
+var list2 = Array.isArray(comps2) ? comps2 : [];
+var n2 = list2.length;
+for (var pi = 0; pi < n2; pi++) {
+  var tid2 = typeof list2[pi].getState_PrimitiveId === 'function'
+    ? list2[pi].getState_PrimitiveId() : null;
+  if (!tid2) continue;
+  var px2 = fx1 + (bw * (pi + 1)) / (n2 + 1);
+  try {
+    await eda.pcb_PrimitiveComponent.modify(tid2, { x: px2, y: cy, rotation: 0 });
+  } catch (e) {
+    out.pcb.placeErr = String(e && e.message);
+  }
+}
+await delay(1200, 'pcb-place');
+
+var b1 = await readBBox();
+out.pcb.componentBBoxAfter = [b1.minX, b1.minY, b1.maxX, b1.maxY];
+
+out.pcb.routing = await eda.pcb_Document.autoRouting();
+await delay(1000, 'route-done');
+
+var pErr = await eda.pcb_Drc.check(true, false, true);
+var pArr = Array.isArray(pErr) ? pErr : [];
+out.pcb.drc.count = pArr.length;
+out.pcb.drc.items = pArr.slice(0, 10);
+
+try {
+  var bom = await eda.pcb_ManufactureData.getBomFile('bom');
+  if (bom) out.artifacts.bom = { name: 'bom.xlsx', size: bom.size, b64: await fileToB64(bom) };
+} catch (e) { out.artifacts.bomErr = String(e && e.message); }
+
+try {
+  var pnp = await eda.pcb_ManufactureData.getPickAndPlaceFile('pickplace');
+  if (pnp) out.artifacts.pickplace = { name: 'pickplace.xlsx', size: pnp.size, b64: await fileToB64(pnp) };
+} catch (e) { out.artifacts.pickplaceErr = String(e && e.message); }
+
+try {
+  var gb = await eda.pcb_ManufactureData.getGerberFile('gerber');
+  if (gb) out.artifacts.gerber = { name: 'gerber.zip', size: gb.size, b64: await fileToB64(gb) };
+} catch (e) { out.artifacts.gerberErr = String(e && e.message); }
 
 return JSON.stringify(out);

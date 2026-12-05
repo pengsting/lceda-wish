@@ -1,0 +1,13 @@
+var DESIGN = __DESIGN_JSON__;
+var stamp = Date.now();
+
+var uuid = await eda.dmt_Project.createProject(
+  DESIGN.title,
+  'gen-' + stamp,
+  undefined,
+  undefined,
+  DESIGN.description || ''
+);
+if (!uuid) throw new Error('createProject 返回 undefined');
+
+return JSON.stringify({ uuid: uuid, title: DESIGN.title });
