@@ -210,11 +210,7 @@ if (DESIGN.autoPlace === true) {
       host = { capPin: capPin4, hostRef: hostRef4, net: String(ww4.net) };
       break;
     }
-    if (host) {
-      var hd0 = DIR[chipSides[host.hostRef] || 'B'];
-      // 顶端引脚上方被 R1/BOOT0 占着，电容挂上去会把 BOOT0 的路堵死（实测布线失败）
-      if (hd0[0] === 0 && hd0[1] > 0) host = null;
-    }
+
     if (!host) {
       // 没有电源脚可挂（或顶端让位）：退到左侧空位，仍用自己的符号
       var slotX = coreBox.minX - 105;
@@ -262,7 +258,9 @@ if (DESIGN.autoPlace === true) {
       cy4 = hp.y + hdir[1] * (LEAD + 20);
       rotList = [0, 90, 180, 270];
     } else {
-      cy4 = hp.y;
+      // 左右边的相邻脚也是 10 间距，地符号就贴在旁边，所以电容要竖直让开
+      var CAP_SHIFT_Y = (hp.y >= (coreBox.minY + coreBox.maxY) / 2) ? 50 : -50;
+      cy4 = hp.y + CAP_SHIFT_Y;
       cx4 = hp.x + hdir[0] * (LEAD + 20);
       rotList = [0, 90, 180, 270];
     }
@@ -343,9 +341,10 @@ if (DESIGN.autoPlace === true) {
     out.capWiring.push({
       designator: cap4.designator,
       hostRef: host.hostRef,
-      net: host.net,
+      net: String(host.net),
       lead: LEAD,
-      dir: hdir
+      dir: hdir,
+      shiftY: (cy4 - hp.y)
     });
   }
 
@@ -409,13 +408,28 @@ if (USE_FLAGS) {
 }
 
 var sides = ORTHO.pinSides(pinMap).sides;
+// 电容电源脚要挂一个 +3V3 符号：不然"引脚 -> 导线 -> 电容 -> 地符号"整条竖线上看不到电源，
+// 只会看到末端一个地符号，读起来像 VDD 直接接到了 GND。
+var sideFlag = {};
+for (var cw3 = 0; cw3 < (out.capWiring || []).length; cw3++) {
+  var cc = out.capWiring[cw3];
+  for (var pn6 in (capNets[cc.designator] || {})) {
+    var net6 = capNets[cc.designator][pn6];
+    if (ORTHO.netClass(net6) === 'ground') continue;
+    var ref6 = cc.designator + '.' + pn6;
+    flagsNeeded[ref6] = net6;
+    sideFlag[ref6] = true;      // 这个脚上本来就连着导线，符号要侧着放
+  }
+}
 var OUT_DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
-function rotOf(cls, dir) {
-  // 坐标方向：本图 +y 朝上。
-  // +3V3 符号 0° 时本体朝上，GND 符号 0° 时本体朝下 —— 两者恰好相反，
-  // 用同一张表必然把其中一种翻面（改了电源就坏地，改了地就坏电源，已经各错一次）。
-  var power = dir[1] > 0 ? 0 : (dir[0] > 0 ? 90 : (dir[1] < 0 ? 180 : 270));
-  return cls === 'ground' ? (power + 180) % 360 : power;
+// 旋转语义已用标定实验测出（见 _rot.png / docs/schematic-style.md）：
+//   GND 符号：0° 朝左、90° 朝上、180° 朝右、270° 朝下
+// 文档里写的"0° 朝下"与实际图形不符，必须以实测为准。
+function rotOfGround(dir) {
+  if (dir[0] < 0) return 0;      // 朝左
+  if (dir[1] > 0) return 90;     // 朝上
+  if (dir[0] > 0) return 180;    // 朝右
+  return 270;                    // 朝下
 }
 out.flags = [];
 out.stubWires = [];
@@ -437,7 +451,9 @@ for (var cq = 0; cq < capList.length; cq++) {
   for (var ck3 in myKeys) {
     var key3 = myKeys[ck3], pinNum = key3.split('.')[1];
     var net3 = (capNets[cf.designator] || {})[pinNum];
-    if (net3) flagsNeeded[key3] = net3;
+    if (!net3) continue;
+    if (hostedCapPin[key3]) continue;   // 这一段已经由导线接到芯片，不要再拉短线
+    flagsNeeded[key3] = net3;
   }
 }
 
@@ -477,6 +493,19 @@ var anchor = {};
     }
   }
 })();
+// 已用导线接回芯片的电容电源脚
+var hostedCapPin = {};
+for (var hc2 = 0; hc2 < (out.capWiring || []).length; hc2++) {
+  var cw3 = out.capWiring[hc2];
+  for (var hw2 = 0; hw2 < DESIGN.wires.length; hw2++) {
+    var w3 = DESIGN.wires[hw2];
+    if (String(w3.net) !== cw3.net) continue;
+    var pair = [w3.pins[0], w3.pins[1]];
+    if (pair[0].split('.')[0] === cw3.designator && pair[1] === cw3.hostRef) hostedCapPin[pair[0]] = cw3.net;
+    if (pair[1].split('.')[0] === cw3.designator && pair[0] === cw3.hostRef) hostedCapPin[pair[1]] = cw3.net;
+  }
+}
+
 var anchorNet = {};
 if (anchor.GND) anchorNet[anchor.GND.net] = true;
 if (anchor.SUP) anchorNet[anchor.SUP.net] = true;
@@ -497,6 +526,17 @@ for (var si = 0; si < 4; si++) {
     var job = arr2[j2];
     var pt = pinMap[job.ref];
     if (!pt) continue;
+    if (hostedCapPin[job.ref]) {
+      var lbH = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        net: job.net, x: pt.x, y: pt.y, rotation: 90
+      });
+      out.labels.push({
+        ref: job.ref, net: job.net, at: [pt.x, pt.y], ok: !!(lbH && lbH.ok),
+        err: lbH && !lbH.ok ? lbH.error : null
+      });
+      continue;
+    }
     var ex = pt.x + dir2[0] * job.len;
     var ey = pt.y + dir2[1] * job.len;
 
@@ -510,17 +550,27 @@ for (var si = 0; si < 4; si++) {
     if (!stub || !stub.ok) fail('stub ' + job.ref, JSON.stringify(stub && stub.error));
     out.stubWires.push({ ref: job.ref, net: job.net, line: [pt.x, pt.y, ex, ey] });
 
-    var rot2 = rotOf(ORTHO.netClass(job.net), dir2);
+    var cls2 = ORTHO.netClass(job.net);
+    var rot2 = rotOfGround(dir2);
 
     var useLabel = (DESIGN.powerStyle === 'label') && !anchorRefOf[job.ref];
-    if (!useLabel) {
+    if (cls2 === 'supply') {
+      // 参考图画法：VDD 脚就是一根短线 + 竖排 "3V3" 文字，不用电源符号
+      var lb2 = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        net: job.net, x: ex, y: ey, rotation: 90
+      });
+      out.labels.push({
+        ref: job.ref, net: job.net, at: [ex, ey], ok: !!(lb2 && lb2.ok),
+        err: lb2 && !lb2.ok ? lb2.error : null
+      });
+    } else if (!useLabel) {
       var fres = await eda.sch_SourcePrimitiveComponent.addNetFlag({
         projectId: ID.projectId,
         schematicName: ID.schematicName,
         pageName: ID.pageName,
-        type: ORTHO.netClass(job.net) === 'ground'
-          ? ESCH_SourcePrimitiveComponentNetFlagType.GROUND
-          : ESCH_SourcePrimitiveComponentNetFlagType.POWER,
+        // 只用地符号；电源用上面的网络标签（参考图就是这么画的）
+        type: 'Ground',
         net: job.net,
         x: ex,
         y: ey,
@@ -586,7 +636,12 @@ for (var hj in hostedIdx) {
     // 引脚在上下边：先竖着出去，再横过去
     line2 = [chipSide.x, chipSide.y, chipSide.x, capSide.y, capSide.x, capSide.y];
   } else {
-    line2 = [chipSide.x, chipSide.y, capSide.x, chipSide.y, capSide.x, capSide.y];
+    var sy = cw2.shiftY || 0;
+    var out20 = chipSide.x + (cw2.dir[0] * 20);
+    line2 = [chipSide.x, chipSide.y,
+             out20, chipSide.y,
+             out20, chipSide.y + sy,
+             capSide.x, chipSide.y + sy];
   }
   wireJobs.push({ net: cw2.net, line: line2, auto: false });
 }
@@ -685,6 +740,37 @@ for (var q = 0; q < sArr.length; q++) {
   out.drc.byType[tname] = (out.drc.byType[tname] || 0) + 1;
 }
 out.drc.items = sArr.slice(0, 50);
+
+// ---- 标定探针：按 0/90/180/270 各放一个 GND 和 +3V3，渲染出来一次看清方向
+if (DESIGN.rotProbe === true) {
+  out.rotProbe = [];
+  for (var rp2 = 0; rp2 < 4; rp2++) {
+    for (var kind = 0; kind < 2; kind++) {
+      var isG = kind === 0;
+      var px = isG ? 150 : 300;
+      var py = 200 + rp2 * 100;
+      var rf = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        type: isG ? 'Ground' : 'Power',
+        net: isG ? 'GND' : '+3V3',
+        x: px, y: py, rotation: rp2 * 90
+      });
+      out.rotProbe.push({ kind: isG ? 'GND' : '3V3', rot: rp2 * 90, at: [px, py], ok: !!(rf && rf.ok) });
+    }
+  }
+  var rr = await eda.sch_Document.renderRegion({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    region: { minX: 60, minY: 120, maxX: 420, maxY: 620 }, width: 900, format: 'png'
+  });
+  if (rr && rr.ok && typeof rr.value.arrayBuffer === 'function') {
+    var abr = await rr.value.arrayBuffer();
+    var br = new Uint8Array(abr), binr = '';
+    for (var ri = 0; ri < br.length; ri += 8192) {
+      binr += String.fromCharCode.apply(null, br.subarray(ri, ri + 8192));
+    }
+    out.rotProbeB64 = btoa(binr);
+  }
+}
 
 // ---- 人工画法判据（不是"能不能连通"，而是"像不像人画的"）
 // ① 导线不得穿过任何器件本体（上一轮 19/32 脚的线就穿进了电容里）
@@ -816,6 +902,27 @@ try {
     }
   } else {
     out.render = { error: JSON.stringify(rp && rp.error), region: region };
+  }
+
+  // 放大看单个符号：全图 1800px 时符号只有 20px 左右，判断不了"画的到底是电源还是地"
+  if (out.flags.length) {
+    try {
+      var fz = out.flags[0];
+      var zr = { minX: fz.at[0] - 80, minY: fz.at[1] - 80, maxX: fz.at[0] + 80, maxY: fz.at[1] + 80 };
+      var rz = await eda.sch_Document.renderRegion({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        region: zr, width: 900, format: 'png'
+      });
+      if (rz && rz.ok && typeof rz.value.arrayBuffer === 'function') {
+        var abz = await rz.value.arrayBuffer();
+        var bz = new Uint8Array(abz), binz = '';
+        for (var zi = 0; zi < bz.length; zi += 8192) {
+          binz += String.fromCharCode.apply(null, bz.subarray(zi, zi + 8192));
+        }
+        out.zoomB64 = btoa(binz);
+        out.zoomAt = { ref: fz.ref, net: fz.net, at: fz.at, region: zr };
+      }
+    } catch (e5) { out.zoomErr = String(e5 && e5.message); }
   }
 } catch (e) {
   out.render = { error: String(e && e.message) };
