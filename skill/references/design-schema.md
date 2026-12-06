@@ -79,7 +79,7 @@ python skill/scripts/nl2design.py --prompt "画一块 5V 转 3.3V 的板子" -o 
 
 | 字段 | 默认 | 作用 | 判据 |
 |---|---|---|---|
-| `autoPlace` | false | 打开后，**两端都接电源/地网的 2 脚器件**（去耦电容）会被摆到自己那颗电源脚外侧 `LEAD=40` 处，电源脚朝内 | `capWiring` 有记录；`layoutViolations` 为空 |
+| `autoPlace` | false | 打开后，**两端都接电源/地网的 2 脚器件**（去耦电容）会 T 接到自己那颗 VDD 引线的中途（`T = 引脚 + 45·dir`），另一端朝外接 GND | `capWiring` 有记录；网表里该 VDD 脚与电容同网 |
 | `powerFlags` | false | 电源/地改用网络符号（引脚先出一段短线，符号挂线端） | 符号数与网表网络名 |
 | `powerStyle` | `flag` | `flag` = 逐脚挂符号；`label` = 短线 + 网络标签（实测标签多了更乱，默认不开） | 符号/标签计数 |
 | `keepPowerSpan` | 60 | 电源网跨度超过它就换成符号；**电容到自己电源脚的那段永远保留导线** | 导线数 |
