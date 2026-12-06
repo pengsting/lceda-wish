@@ -4,8 +4,15 @@
     python gen.py --design ../../cases/a-coldstart/design.json
     python gen.py --design design.json --report out/report.json --keep-session
 
+    # 在已有工程里改（不新建）：整页重画
+    python gen.py --design design.json --into preston-stm32f103rct6-minsys-auto-42
+
+    # 在已有工程里只重画一小块（其余图元零改动）
+    python gen.py --design design.json --into <工程名> --redraw C3
+
 流程分两阶段：先在会话 A 建工程并关闭，再用 open --path 全新打开工程。
 同会话内 createProject + openProject 会让工程里出现两套同名 Board。
+给了 --into 就跳过建工程阶段，直接打开那个工程改，工程名/UUID 不变。
 """
 
 import argparse
@@ -33,6 +40,49 @@ DEFAULT_PREFIX = "preston"
 def project_root():
     home = os.path.expanduser("~")
     return os.path.join(home, "Documents", "LCEDA-Pro", "projects")
+
+
+def list_projects(prefix=DEFAULT_PREFIX):
+    root = project_root()
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for name in os.listdir(root):
+        if not name.startswith(prefix):
+            continue
+        if not os.path.exists(os.path.join(root, name, name + ".eprj3")):
+            continue
+        out.append(os.path.join(root, name))
+    out.sort(key=lambda p: os.path.getmtime(p))
+    return out
+
+
+def latest_project(prefix=DEFAULT_PREFIX):
+    found = list_projects(prefix)
+    return os.path.basename(found[-1]) if found else None
+
+
+def subset_design(design, redraw):
+    """只留被点名位号的器件、以及它们引出的线。
+
+    其余器件不进 components，但它们的引脚会在画图时从已有图页读进来（reuse.mode=partial），
+    所以布局仍然对齐到它们身上，不会把它们挪走。
+    """
+    keep = [str(x).strip() for x in redraw if str(x).strip()]
+    known = {c["designator"] for c in design.get("components") or []}
+    missing = [d for d in keep if d not in known]
+    if missing:
+        raise SystemExit(f"需求单里没有这些位号：{', '.join(missing)}")
+
+    comps = [c for c in design.get("components") or [] if c["designator"] in keep]
+    wires = [
+        w for w in design.get("wires") or []
+        if any(p.split(".", 1)[0] in keep for p in w.get("pins") or [])
+    ]
+    sub = dict(design)
+    sub["components"] = comps
+    sub["wires"] = wires
+    return sub
 
 
 def load_design(path):
@@ -218,6 +268,9 @@ def verify(design, result):
             tuple(p.split(".", 1)) for p in w["pins"]
         )
     flags_mode = design.get("powerFlags") is True
+    # 局部重画只核对"这一块还在不在同一个网里"：同一网络上别的器件的脚本来就该在，
+    # 那不算多出来（拿整页网表做全集比对，会把每次局部改都判成失败）。
+    partial = (design.get("reuse") or {}).get("mode") == "partial"
     for name, expected in expected_nets.items():
         if name not in nets:
             # 挂了电源/地符号、且这个网只有一个脚时，网表不列它是正常的
@@ -228,6 +281,8 @@ def verify(design, result):
             continue
         actual = set(nets[name])
         if expected != actual:
+            if partial and expected < actual:
+                continue
             missing = expected - actual
             extra = actual - expected
             detail = []
@@ -450,6 +505,14 @@ def main():
                     help=f"工程名前缀，默认 {DEFAULT_PREFIX}")
     ap.add_argument("--ledger", help="把本次生成状态写成约束账本 JSON")
     ap.add_argument("--lock", help="按给定账本做锁定校验（改版用）")
+    ap.add_argument("--into",
+                    help="在已有工程里改，不要新建（工程名，或 latest 取最新的）")
+    ap.add_argument("--redraw",
+                    help="配合 --into：只重画这些位号，逗号分隔（其余图元零改动）")
+    ap.add_argument("--new", action="store_true",
+                    help="同名工程已存在时也强制新建一版（默认拒绝，避免 auto-2/3/4 一路涨）")
+    ap.add_argument("--full", action="store_true",
+                    help="--into 时允许整页重画（默认禁止：用户指哪只能改哪，整页重来要显式声明）")
     args = ap.parse_args()
 
     # 先校验需求单：毫秒级失败，不必等环境检查，也不留下半成品工程
@@ -479,30 +542,79 @@ def main():
         print(f"锁定校验通过：{len(lock.get('components') or [])} 个器件 / "
               f"{len(lock.get('nets') or {})} 个网络未越权")
 
-    wanted = design.get("title")
-    design["title"] = unique_title(design, args.prefix)
-    if wanted and design["title"] != wanted:
-        print(f"\n工程名「{wanted}」已存在，本次使用「{design['title']}」")
+    # ---- 在已有工程里改 vs 新建工程
+    redraw = [s for s in (args.redraw or "").replace(";", ",").split(",") if s.strip()]
+    reuse = (args.into or "").strip()
+    if reuse.lower() == "latest":
+        reuse = latest_project(args.prefix)
+        if not reuse:
+            print("\n没有找到可复用的工程（前缀 %s）" % args.prefix)
+            return 2
+    elif reuse.lower() == "auto":
+        # auto：同名工程在就改它，没有才新建。用例脚本和日常改图都用这个，永远不会多出一版。
+        stem = f"{args.prefix}-{design.get('title')}" if args.prefix else design.get("title")
+        reuse = stem if os.path.exists(os.path.join(project_root(), stem, stem + ".eprj3")) else ""
+
+    if reuse:
+        design["title"] = reuse
+        if redraw:
+            design = subset_design(design, redraw)
+            design["reuse"] = {"mode": "partial", "redraw": redraw}
+        elif not args.full:
+            # 用户说"改这里"，就只能改这里。整页重画会把没提的地方一起重排，
+            # 即使看起来更好，也是越权——必须显式 --full 才允许。
+            print("\n拒绝整页重画：--into 没带 --redraw。")
+            print("  用户指哪改哪 : --redraw C3        （只重画点名的位号，块外零改动）")
+            print("  真要先整体重来: 加 --full         （请先跟用户确认）")
+            return 2
+        else:
+            design["reuse"] = {"mode": "wipe"}
+    else:
+        if redraw:
+            print("\n--redraw 必须和 --into 一起用（不然没有可改的工程）")
+            return 2
+        wanted = design.get("title")
+        stem = f"{args.prefix}-{wanted}" if args.prefix else wanted
+        # 同名工程已经在，就别再悄悄新建一版：以前每轮都 createProject，
+        # 结果 auto-2 一路涨到 auto-42，用户打开的还是旧工程，看不到任何修改。
+        if not args.new and os.path.exists(os.path.join(project_root(), stem)):
+            print(f"\n工程「{stem}」已经存在。要改它，请用 --into（不会新建）：")
+            print(f"  整页重画、工程不变: python gen.py --design {args.design} --into {stem}")
+            print(f"  只重画一小块      : python gen.py --design {args.design} --into {stem} --redraw C3")
+            print(f"  自动化用法        : --into auto（有就改，没有才建）")
+            print(f"  确实要另开一版    : 加 --new")
+            return 2
+        design["title"] = unique_title(design, args.prefix)
+        if wanted and design["title"] != wanted:
+            print(f"\n工程名「{wanted}」已存在，本次使用「{design['title']}」")
 
     root = project_root()
     proj_dir = os.path.join(root, design["title"])
     proj_path = os.path.join(proj_dir, design["title"] + ".eprj3")
 
+    if reuse:
+        if not os.path.exists(proj_path):
+            print(f"\n找不到工程: {proj_path}")
+            return 2
+        print(f"在已有工程里改: {design['title']}")
+        print(f"  模式: {'局部重画 ' + ','.join(redraw) if redraw else '整页重画（工程不变）'}")
+
     session = None
     session2 = None
-    try:
-        session = lceda_cli.open_session(headless=True)
-        run_stage(CREATE_TEMPLATE, design, session, timeout=180)
-    except Exception as exc:
-        print(f"\n建工程失败: {exc}")
-        return 3
-    finally:
-        if session and not args.keep_session:
-            lceda_cli.close_session(session)
+    if not reuse:
+        try:
+            session = lceda_cli.open_session(headless=True)
+            run_stage(CREATE_TEMPLATE, design, session, timeout=180)
+        except Exception as exc:
+            print(f"\n建工程失败: {exc}")
+            return 3
+        finally:
+            if session and not args.keep_session:
+                lceda_cli.close_session(session)
 
-    if not wait_project_ready(proj_path):
-        print(f"\n工程文件未落盘: {proj_path}")
-        return 3
+        if not wait_project_ready(proj_path):
+            print(f"\n工程文件未落盘: {proj_path}")
+            return 3
 
     try:
         session2 = lceda_cli.open_session(path=proj_path, headless=True)

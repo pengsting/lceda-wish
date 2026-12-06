@@ -40,3 +40,6 @@ cases/*/out/
 _inplace_*.png
 _*.png
 _*.json
+out-reflow/
+.tmp/
+out-reflow2/

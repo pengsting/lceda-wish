@@ -8,4 +8,5 @@ cd "$(dirname "$0")"
 
 python ../../skill/scripts/design_check.py design.json | tail -6
 echo "--- 开始生成 ---"
-time python ../../skill/scripts/gen.py --design design.json --report out/report.json
+# --into auto：有同名工程就改它，不新建（见 skill/SKILL.md「工程命名」）
+time python ../../skill/scripts/gen.py --design design.json --into auto --report out/report.json

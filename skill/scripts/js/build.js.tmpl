@@ -90,6 +90,261 @@ var ID = {
   pageName: out.pageName
 };
 
+// ---- 在已有工程里画（不再新建工程）-----------------------------------------------
+// 为什么要有这一段：以前每轮改动都走 createProject，工程 UUID 换新，用户手上打开的
+// 还是旧工程，于是"怎么一直看不到修改"——我在旁边另起了一张图。
+// 现在两种模式都写在 DESIGN.reuse 里，工程名 / UUID / 文件名都不变：
+//   { mode: 'wipe' }                    整页擦掉重画（只换图，不换工程）
+//   { mode: 'partial', redraw: [位号] }  只删这些位号的器件与它们引出的线，其余图元一律不碰
+var REUSE = DESIGN.reuse || null;
+var preState = null;
+var removedInPartial = [];
+var existingPins = {};
+
+function flatLineOf(raw) {
+  var a = [];
+  if (!Array.isArray(raw)) return a;
+  for (var i = 0; i < raw.length; i++) {
+    if (Array.isArray(raw[i])) { a.push(Number(raw[i][0]), Number(raw[i][1])); }
+    else if (typeof raw[i] === 'number') { a.push(raw[i]); }
+  }
+  return a;
+}
+
+// 导线的两端点。读回来是点对形式，也兼容扁平数组。
+function endpointsOf(line) {
+  var f = [];
+  if (!Array.isArray(line) || line.length < 4) return f;
+  if (Array.isArray(line[0])) {
+    f.push([Number(line[0][0]), Number(line[0][1])]);
+    f.push([Number(line[line.length - 1][0]), Number(line[line.length - 1][1])]);
+  } else {
+    f.push([line[0], line[1]]);
+    f.push([line[line.length - 2], line[line.length - 1]]);
+  }
+  return f;
+}
+
+function nearPt(ax, ay, bx, by, tol) {
+  var t = (tol === undefined) ? 0.6 : tol;
+  return Math.abs(ax - bx) <= t && Math.abs(ay - by) <= t;
+}
+
+async function readPage() {
+  // 区域查询是异步刷新的：刚打开时可能返回空数组而不报错（静默空），必须重试
+  var list = [];
+  for (var at = 0; at < 6; at++) {
+    var r = await eda.sch_Document.getElementsInRegion({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      region: { minX: -100000, minY: -100000, maxX: 100000, maxY: 100000 }
+    });
+    if (r && r.ok && (r.value || []).length) { list = r.value; break; }
+    await delay(1200, 'read-page-' + at);
+  }
+  var comps = [], wires = [], flags = [], labels = [];
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (e.type === 'Component') {
+      comps.push({ designator: e.designator, primitiveId: e.primitiveId, x: e.x, y: e.y, rotation: e.rotation || 0 });
+    } else if (e.type === 'Wire') {
+      wires.push({ primitiveId: e.primitiveId, net: e.net, line: flatLineOf(e.line) });
+    } else if (e.type === 'NetFlag') {
+      flags.push({ primitiveId: e.primitiveId, net: e.net, x: e.x, y: e.y, rotation: e.rotation || 0 });
+    } else if (e.type === 'NetLabel') {
+      labels.push({ primitiveId: e.primitiveId, net: e.net, x: e.x, y: e.y, rotation: e.rotation || 0 });
+    }
+  }
+  return { components: comps, wires: wires, flags: flags, labels: labels };
+}
+
+async function pinsOf(primitiveId) {
+  var g = await eda.sch_SourcePin.getGeometry({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    primitiveId: primitiveId
+  });
+  var arr = (g && g.ok) ? (g.value || []) : [];
+  return arr.map(function (p) { return { number: p.pinNumber, x: p.x, y: p.y }; });
+}
+
+if (REUSE) {
+  var rtab = await eda.dmt_EditorControl.openDocument(page.uuid);
+  if (!rtab) fail('reuse-open', '打开已有图页失败');
+  await eda.dmt_EditorControl.waitForDocumentReady(rtab);
+  await eda.sch_Document.waitForAllDocsConsistent();
+  await delay(1500, 'reuse-ready');
+
+  preState = await readPage();
+  out.preState = preState;   // 宿主拿它逐图元比对：块外的坐标 / primitiveId 必须一模一样
+  try {
+    var nfb = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+    if (nfb) out.netlistBefore = String((await nfb.text()) || '');
+  } catch (eb0) { out.netlistBeforeErr = String(eb0 && eb0.message); }
+
+  if (REUSE.mode === 'partial') {
+    var redraw = REUSE.redraw || [];
+    var redrawId = {};
+    for (var rd = 0; rd < redraw.length; rd++) redrawId[redraw[rd]] = true;
+
+    // 被重画器件的引脚坐标：删线、删符号都以这些点为基准，不靠包围盒估
+    var anchors = [];
+    for (var pc = 0; pc < preState.components.length; pc++) {
+      var cc = preState.components[pc];
+      if (!redrawId[cc.designator]) continue;
+      var pp = await pinsOf(cc.primitiveId);
+      for (var pq = 0; pq < pp.length; pq++) anchors.push({ x: pp[pq].x, y: pp[pq].y });
+    }
+    if (!anchors.length) fail('reuse', '重画清单里的位号在图上一个都没找到：' + redraw.join(','));
+
+    function onAnchor(x, y) {
+      for (var a = 0; a < anchors.length; a++) if (nearPt(x, y, anchors[a].x, anchors[a].y)) return true;
+      return false;
+    }
+
+    // 1) 删导线：任一端点落在被重画器件的引脚上就整根删掉。
+    //    这类线本来就是一整块（电容到它那颗 VDD 脚的 T 接线），不会牵动别的器件。
+    var deadPts = [];
+    for (var dwi = 0; dwi < preState.wires.length; dwi++) {
+      var wq = preState.wires[dwi];
+      var eps = endpointsOf(wq.line);
+      var hit = false;
+      for (var ei = 0; ei < eps.length; ei++) if (onAnchor(eps[ei][0], eps[ei][1])) hit = true;
+      if (!hit) continue;
+      var rwr = await eda.sch_SourcePrimitiveWire.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: wq.primitiveId
+      });
+      if (rwr && rwr.ok === false) out.reuseErr = JSON.stringify(rwr.error);
+      for (var ek = 0; ek < eps.length; ek++) deadPts.push(eps[ek]);
+      removedInPartial.push({ kind: 'wire', net: wq.net, line: wq.line });
+    }
+
+    function onDeadEnd(x, y) {
+      for (var dp = 0; dp < deadPts.length; dp++) if (nearPt(x, y, deadPts[dp][0], deadPts[dp][1])) return true;
+      return false;
+    }
+
+    // 2) 删符号/标签：锚点正好落在被删导线的端点上（就是那条引线末端的符号），
+    //    别的电容、别的脚的符号一个都不许碰。
+    for (var fi0 = 0; fi0 < preState.flags.length; fi0++) {
+      var fg0 = preState.flags[fi0];
+      if (!onDeadEnd(fg0.x, fg0.y)) continue;
+      await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: fg0.primitiveId
+      });
+      removedInPartial.push({ kind: 'flag', net: fg0.net, at: [fg0.x, fg0.y] });
+    }
+    for (var li0 = 0; li0 < preState.labels.length; li0++) {
+      var lb0 = preState.labels[li0];
+      if (!onDeadEnd(lb0.x, lb0.y)) continue;
+      await eda.sch_SourcePrimitiveAttribute.removeNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: lb0.primitiveId
+      });
+      removedInPartial.push({ kind: 'label', net: lb0.net, at: [lb0.x, lb0.y] });
+    }
+
+    // 3) 删器件本身，后面按同一套摆放规则重新放
+    for (var pc2 = 0; pc2 < preState.components.length; pc2++) {
+      var cc2 = preState.components[pc2];
+      if (!redrawId[cc2.designator]) continue;
+      await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: cc2.primitiveId
+      });
+      removedInPartial.push({ kind: 'component', designator: cc2.designator, at: [cc2.x, cc2.y] });
+    }
+    if (removedInPartial.length === 0) fail('reuse', '没有删掉任何图元，位号可能写错');
+
+    // 4) 其它器件的引脚原样带进 pinMap：重画那一块要"对齐"到它们身上，绝不挪它们
+    for (var pc3 = 0; pc3 < preState.components.length; pc3++) {
+      var cc3 = preState.components[pc3];
+      if (redrawId[cc3.designator]) continue;
+      var pp3 = await pinsOf(cc3.primitiveId);
+      for (var p3 = 0; p3 < pp3.length; p3++) {
+        existingPins[cc3.designator + '.' + pp3[p3].number] = { x: pp3[p3].x, y: pp3[p3].y };
+      }
+      out.components.push({
+        designator: cc3.designator, lcsc: cc3.lcsc || '', name: '', primitiveId: cc3.primitiveId,
+        existing: true, x: cc3.x, y: cc3.y
+      });
+    }
+    out.reuseLog = '局部重画 ' + redraw.join(',') + '：删 ' + removedInPartial.length +
+      ' 个图元，其余 ' + out.components.length + ' 个器件原样保留';
+    out.removedInPartial = removedInPartial;   // 宿主靠这份清单豁免"被点名的那几件"，其余必须零改动
+
+    // 改前那张局部图：拿位号的位置框一块出来，人可以直接对比"改之前长什么样"
+    var bb0 = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+    for (var bz = 0; bz < preState.components.length; bz++) {
+      var bc = preState.components[bz];
+      if (!redrawId[bc.designator]) continue;
+      bb0.minX = Math.min(bb0.minX, bc.x); bb0.maxX = Math.max(bb0.maxX, bc.x);
+      bb0.minY = Math.min(bb0.minY, bc.y); bb0.maxY = Math.max(bb0.maxY, bc.y);
+    }
+    if (isFinite(bb0.minX)) {
+      out.blockRegion = { minX: bb0.minX - 160, minY: bb0.minY - 160, maxX: bb0.maxX + 160, maxY: bb0.maxY + 160 };
+      try {
+        var rb0 = await eda.sch_Document.renderRegion({
+          projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+          region: out.blockRegion, width: 900, format: 'png'
+        });
+        if (rb0 && rb0.ok && typeof rb0.value.arrayBuffer === 'function') {
+          var ab0 = await rb0.value.arrayBuffer();
+          var by0 = new Uint8Array(ab0), bn0 = '';
+          for (var bi0 = 0; bi0 < by0.length; bi0 += 8192) {
+            bn0 += String.fromCharCode.apply(null, by0.subarray(bi0, bi0 + 8192));
+          }
+          out.beforeB64 = btoa(bn0);
+        }
+      } catch (eb1) { out.beforeErr = String(eb1 && eb1.message); }
+    }
+
+    await delay(800, 'partial-del');
+  } else {
+    // wipe：整页擦掉重画。顺序是"线 -> 标签 -> 器件"，先删器件会让挂在它上面的线一起消失，
+    // 后面的 remove 就会报找不到而干扰记账。
+    var wDel = 0, lDel = 0, fDel = 0, cDel = 0;
+    for (var wi0 = 0; wi0 < preState.wires.length; wi0++) {
+      await eda.sch_SourcePrimitiveWire.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: preState.wires[wi0].primitiveId
+      });
+      wDel++;
+    }
+    for (var li1 = 0; li1 < preState.labels.length; li1++) {
+      await eda.sch_SourcePrimitiveAttribute.removeNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: preState.labels[li1].primitiveId
+      });
+      lDel++;
+    }
+    for (var fi1 = 0; fi1 < preState.flags.length; fi1++) {
+      await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: preState.flags[fi1].primitiveId
+      });
+      fDel++;
+    }
+    for (var ci0 = 0; ci0 < preState.components.length; ci0++) {
+      await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: preState.components[ci0].primitiveId
+      });
+      cDel++;
+    }
+    out.wipeLog = { wires: wDel, labels: lDel, flags: fDel, components: cDel };
+    await delay(1200, 'wipe');
+
+    // 擦干净才许往下画：残留一件，后面就会出现两个同名器件
+    var left = await readPage();
+    var leftN = left.components.length + left.wires.length + left.flags.length + left.labels.length;
+    out.wipeLeft = leftN;
+    if (leftN > 0) fail('wipe', '整页擦除后还剩 ' + leftN + ' 个图元（器件' +
+      left.components.length + ' 线' + left.wires.length + ' 符号' + left.flags.length +
+      ' 标签' + left.labels.length + '）');
+  }
+}
+
 var pinMap = {};
 for (var k = 0; k < DESIGN.components.length; k++) {
   var c = DESIGN.components[k];
@@ -128,6 +383,9 @@ for (var k = 0; k < DESIGN.components.length; k++) {
 }
 
 out.pinMap = pinMap;
+
+// 局部重画：把没被点名的器件引脚并进来。摆放规则靠这些引脚对齐，插进来它们才不会被挪动。
+for (var ek0 in existingPins) pinMap[ek0] = existingPins[ek0];
 
 // ---- 贴脚摆放：去耦电容紧贴它要去的那个电源脚
 // 依据（真人画法）：电容与芯片脚之间只留一格，连线就是一根直的，没必要拐台阶。
@@ -189,9 +447,12 @@ if (DESIGN.autoPlace === true) {
   // 也不像"丢在角落各挂一个 3V3 标签"那样看不出归属。
   var OUTDIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
   var chipSides = ORTHO.pinSides(pinMap).sides;
-  var RISER = 60;      // 引线长度：要容得下 T 接点（45）再留一点
-  var TAP_AT = 45;     // T 接点离引脚的距离
-  var CAP_OFF = 50;    // 电容离引线的横向/纵向距离（符号本体宽 40，留 10 空隙）
+  var RISER = 60;      // 引线长度（电源符号就挂在这条引线的末端）
+  var TAP_AT = 45;     // 电容 T 接在引线中途（末端 15 留给 3V3 符号，两者不叠）
+  var TAP_AT_UNUSED = 60;     // 旧说明保留：
+                       // 端点对端点会自动并网，中途 T 接不并网，只能给两段都命名
+                       // ——而两段都命名就会印出两个 +3V3（实测截图）。
+  var CAP_OFF = 35;    // 电容离引线的横向/纵向距离：50 时甩得太远，35 贴近引线
   out.tapHosts = {};
 
   for (var ci4 = 0; ci4 < caps.length; ci4++) {
@@ -222,12 +483,12 @@ if (DESIGN.autoPlace === true) {
       // 引线是竖的 -> 连接段横着走，电容竖放（两脚上下）
       conn4 = { x: t4.x - CAP_OFF, y: t4.y };
       // 中心优先放在"更外侧"（顺着引线方向再走 20），这样电源脚朝芯片、GND 脚朝外
-      var beyondY = conn4.y + (dir4[1] > 0 ? 20 : -20);
+      var beyondY = conn4.y + (dir4[1] > 0 ? 10 : -10);
       centers4 = [{ x: conn4.x, y: beyondY }, { x: conn4.x, y: conn4.y - (beyondY - conn4.y) }];
     } else {
       // 引线是横的 -> 连接段竖着走，电容横放（两脚左右）
       conn4 = { x: t4.x, y: t4.y + CAP_OFF };
-      var beyondX = conn4.x + (dir4[0] > 0 ? 20 : -20);
+      var beyondX = conn4.x + (dir4[0] > 0 ? 10 : -10);
       centers4 = [{ x: beyondX, y: conn4.y }, { x: conn4.x - (beyondX - conn4.x), y: conn4.y }];
     }
 
@@ -454,8 +715,16 @@ for (var th in (out.tapHosts || {})) {
 }
 
 var jobsBySide = { L: [], R: [], T: [], B: [] };
+// 局部重画只给"被重画的器件"补装饰：块外器件的引脚在上一版已经画好了，
+// 再补一遍就是凭空多出两根引线和两个网络名（实测 C3 局部重画后 47/48 脚各多一条线）。
+var PARTIAL_OWNER = null;
+if (REUSE && REUSE.mode === 'partial') {
+  PARTIAL_OWNER = {};
+  for (var po0 = 0; po0 < (REUSE.redraw || []).length; po0++) PARTIAL_OWNER[REUSE.redraw[po0]] = true;
+}
 for (var fr in flagsNeeded) {
   if (!pinMap[fr]) continue;
+  if (PARTIAL_OWNER && !PARTIAL_OWNER[fr.split('.')[0]]) continue;
   var fsd0 = sides[fr] || 'L';
   jobsBySide[fsd0].push({
     ref: fr, net: flagsNeeded[fr], side: fsd0,
@@ -564,13 +833,16 @@ for (var si = 0; si < 4; si++) {
     var ex = pt.x + dir2[0] * job.len;
     var ey = pt.y + dir2[1] * job.len;
 
-    var stub = await eda.sch_SourcePrimitiveWire.add({
+    // 电源/地的短线不命名：命名就会在线上多印一次网名（"两个 +3V3" 的来源），
+    // 网的归属改由末端的符号决定；只有真信号线（BOOT0 这类）才写 net。
+    var stubAdd = {
       projectId: ID.projectId,
       schematicName: ID.schematicName,
       pageName: ID.pageName,
-      line: [pt.x, pt.y, ex, ey],
-      net: job.net
-    });
+      line: [pt.x, pt.y, ex, ey]
+    };
+    if (ORTHO.netClass(String(job.net)) === 'signal') stubAdd.net = job.net;
+    var stub = await eda.sch_SourcePrimitiveWire.add(stubAdd);
     if (!stub || !stub.ok) fail('stub ' + job.ref, JSON.stringify(stub && stub.error));
     out.stubWires.push({ ref: job.ref, net: job.net, line: [pt.x, pt.y, ex, ey] });
 
@@ -578,13 +850,20 @@ for (var si = 0; si < 4; si++) {
     var rot2 = rotOfGround(dir2);
 
     var useLabel = (DESIGN.powerStyle === 'label') && !anchorRefOf[job.ref];
-    if (cls2 === 'supply' && out.tapHosts && out.tapHosts[job.ref]) {
-      // 这条引线已经用 net 命名（EDA 会在线上显示 +3V3），再贴一个标签就是重复
-      out.tapHostLabels = (out.tapHostLabels || []).concat(job.ref);
-      continue;
-    }
-    if (cls2 === 'supply' || job.forceLabel) {
-      // 参考图画法：VDD 脚就是一根短线 + 竖排 "3V3" 文字，不用电源符号
+    if (cls2 === 'supply' && !job.forceLabel) {
+      // 电源脚挂 +3V3 电源符号（和地符号同一套画法）：符号自带网名，
+      // 线上不再印文字，所以图上不会出现"两个 +3V3"。
+      var pf2 = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        // 电源符号的 0° 是"朝上、引脚在下"，与地符号相反，所以朝向要反着给
+        type: 'Power', net: job.net, x: ex, y: ey, rotation: (rot2 + 180) % 360
+      });
+      out.flags.push({
+        ref: job.ref, net: job.net, side: sd2, len: job.len, at: [ex, ey], rotation: rot2,
+        ok: !!(pf2 && pf2.ok), err: pf2 && !pf2.ok ? pf2.error : null
+      });
+    } else if (job.forceLabel) {
+      // 相邻脚太挤，宽 80 的符号会横穿邻线，只能退回竖排文字
       var lb2 = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
         net: job.net, x: ex, y: ey, rotation: 90
@@ -709,7 +988,9 @@ for (var wj = 0; wj < wireJobs.length; wj++) {
     pageName: ID.pageName,
     line: job.line
   };
-  wadd.net = job.net;   // 实测：端点贴在中段上不会自动并网，必须两边都显式命名
+  // 电源/地不命名：线上会多印一次网名（"两个 +3V3" 就是这么来的）。
+  // 电容那一段和引线末端是"端点对端点"，EDA 自己会并网，靠末端的符号定网名。
+  if (ORTHO.netClass(String(job.net)) === 'signal') wadd.net = job.net;
   var wr = await eda.sch_SourcePrimitiveWire.add(wadd);
   if (!wr || !wr.ok) fail('wire ' + job.net, JSON.stringify(wr && wr.error));
   out.wires.push({ net: job.net, primitiveId: wr.value.primitiveId, line: job.line, auto: job.auto });
@@ -945,6 +1226,39 @@ try {
   out.render = { error: String(e && e.message) };
 }
 
+
+// 在已有工程里改，必须显式保存：新建工程靠会话关闭时落盘，改图靠不住那一下
+if (REUSE) {
+  try {
+    var rsv = await eda.sch_Document.save();
+    out.saveRaw = rsv;
+    await delay(2000, 'reuse-save');
+  } catch (e6) { out.saveErr = String(e6 && e6.message); }
+  // 改后整页快照：宿主拿它和 preState 逐图元比对，块外零改动才算过
+  try { out.postState = await readPage(); } catch (e7) { out.postErr = String(e7 && e7.message); }
+  try {
+    var nf0 = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+    if (nf0) out.netlistAfter = String((await nf0.text()) || '');
+  } catch (e8) { out.netlistErr = String(e8 && e8.message); }
+}
+
+  // 改后同一块再渲染一张：和 beforeB64 同一区域、同一宽度，能直接叠着看
+  if (out.blockRegion) {
+    try {
+      var rb1 = await eda.sch_Document.renderRegion({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        region: out.blockRegion, width: 900, format: 'png'
+      });
+      if (rb1 && rb1.ok && typeof rb1.value.arrayBuffer === 'function') {
+        var ab1 = await rb1.value.arrayBuffer();
+        var by1 = new Uint8Array(ab1), bn1 = '';
+        for (var bi1 = 0; bi1 < by1.length; bi1 += 8192) {
+          bn1 += String.fromCharCode.apply(null, by1.subarray(bi1, bi1 + 8192));
+        }
+        out.blockB64 = btoa(bn1);
+      }
+    } catch (eb2) { out.blockErr = String(eb2 && eb2.message); }
+  }
 
 if (DESIGN.skipPcb === true) {
   out.pcb = { skipped: true };
