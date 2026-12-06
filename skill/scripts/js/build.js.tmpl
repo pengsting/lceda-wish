@@ -104,7 +104,8 @@ for (var k = 0; k < DESIGN.components.length; k++) {
     name: dev.name,
     x: c.x,
     y: c.y,
-    designator: c.designator
+    designator: c.designator,
+    rotation: c.rotation || 0
   });
   if (!placed || !placed.ok) fail('place ' + c.designator, JSON.stringify(placed && placed.error));
 
@@ -183,92 +184,22 @@ if (DESIGN.autoPlace === true) {
   out.autoPlace = { core: core, coreBox: coreBox, caps: [], moves: [] };
   out.capWiring = [];
 
-  // 电容挂在它自己的那颗电源脚上：引脚 -> 一段导线 -> 电容，电容另一头接地符号。
-  // 这是去耦电容的标准画法，也是"能用导线连就用导线"的落点：
-  // 上一版把电容丢在一边各自挂电源符号，等于把去耦关系画丢了。
-  var DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
-  var LEAD = 40;      // 引脚到电容那段导线
-  var chipSides = ORTHO.pinSides(pinMap).sides;
+  // 参考图做法：去耦电容不挂在引脚上，单独成一列，上端 3V3、下端 GND。
+  // 引脚那侧只留等长直柱 + 标签，整张图变成"梳齿"，没有拐弯。
+  var CAP_X = coreBox.minX - 165;
+  var CAP_Y0 = coreBox.minY + 40;
+  var CAP_STEP = 150;      // 本体 40 + 上下各 30 短线，间距必须 >100
+  var CAP_COLS = 2;
+  var CAP_COL_STEP = 75;
 
   for (var ci4 = 0; ci4 < caps.length; ci4++) {
-    var cap4 = caps[ci4];
-    var old4 = compOf[cap4.designator];
+    var cap4 = caps[ci4], old4 = compOf[cap4.designator];
     if (!old4) continue;
-
-    // 找它挂在哪个核心器件引脚上（走电源网的那一端）
-    var host = null;
-    for (var wi4 = 0; wi4 < DESIGN.wires.length; wi4++) {
-      var ww4 = DESIGN.wires[wi4];
-      var nc4 = ORTHO.netClass(String(ww4.net));
-      if (nc4 === 'signal') continue;
-      var a4 = ww4.pins[0], b4 = ww4.pins[1];
-      var aIsCap = a4.split('.')[0] === cap4.designator, bIsCap = b4.split('.')[0] === cap4.designator;
-      if (aIsCap === bIsCap) continue;
-      var capPin4 = aIsCap ? a4 : b4, hostRef4 = aIsCap ? b4 : a4;
-      if (hostRef4.split('.')[0] !== core) continue;
-      if (ORTHO.netClass(String(ww4.net)) !== 'supply') continue;
-      host = { capPin: capPin4, hostRef: hostRef4, net: String(ww4.net) };
-      break;
-    }
-
-    if (!host) {
-      // 没有电源脚可挂（或顶端让位）：退到左侧空位，仍用自己的符号
-      var slotX = coreBox.minX - 105;
-      var slotY = coreBox.minY + 45 + ci4 * 80;
-      try {
-        await eda.sch_SourcePrimitiveComponent.remove({
-          projectId: ID.projectId, schematicName: ID.schematicName,
-          pageName: ID.pageName, primitiveId: old4.primitiveId
-        });
-      } catch (e) { out.autoPlace.parkErr = String(e && e.message); }
-      var devS = await eda.lib_Device.getByLcscIds(old4.lcsc);
-      var putS = await eda.sch_SourcePrimitiveComponent.add({
-        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
-        libraryUuid: devS.libraryUuid, name: devS.name,
-        x: slotX, y: slotY, designator: cap4.designator, rotation: 270
-      });
-      if (!putS || !putS.ok) out.autoPlace.parkErr = JSON.stringify(putS && putS.error);
-      if (putS && putS.ok) {
-        old4.primitiveId = putS.value.primitiveId;
-        for (var kk in pinMap) { if (kk.split('.')[0] === cap4.designator) delete pinMap[kk]; }
-        var gS = await eda.sch_SourcePin.getGeometry({
-          projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
-          primitiveId: old4.primitiveId
-        });
-        var plS = gS && gS.ok ? (gS.value || []) : [];
-        for (var pS = 0; pS < plS.length; pS++) {
-          pinMap[cap4.designator + '.' + plS[pS].pinNumber] = { x: plS[pS].x, y: plS[pS].y };
-        }
-        out.autoPlace.moves.push({ designator: cap4.designator, to: [slotX, slotY], rotation: 270, parked: true });
-      }
-      continue;
-    }
-
-    var hp = pinMap[host.hostRef];
-    if (!hp) continue;
-    var hdir = DIR[chipSides[host.hostRef] || 'B'];
-    var vertical = (hdir[1] !== 0);
-
-    // 电容中心：放在引脚外 LEAD+20 处，让它的电源脚正好离引脚 LEAD
-    var cx4, cy4, rotList;
-    // 上下边的引脚：电容要横向让开一格，否则会和相邻那颗地脚的地符号挤在 10 单位里
-    var CAP_SHIFT = 50;
-    if (vertical) {
-      cx4 = hp.x + CAP_SHIFT;
-      cy4 = hp.y + hdir[1] * (LEAD + 20);
-      rotList = [0, 90, 180, 270];
-    } else {
-      // 左右边的相邻脚也是 10 间距，地符号就贴在旁边，所以电容要竖直让开
-      var CAP_SHIFT_Y = (hp.y >= (coreBox.minY + coreBox.maxY) / 2) ? 50 : -50;
-      cy4 = hp.y + CAP_SHIFT_Y;
-      cx4 = hp.x + hdir[0] * (LEAD + 20);
-      rotList = [0, 90, 180, 270];
-    }
-
-    var target = { x: (vertical ? hp.x + CAP_SHIFT : hp.x + hdir[0] * LEAD),
-                   y: (vertical ? hp.y + hdir[1] * LEAD : hp.y) };
+    var cx4 = CAP_X + (ci4 % CAP_COLS) * CAP_COL_STEP;
+    var cy4 = CAP_Y0 + Math.floor(ci4 / CAP_COLS) * CAP_STEP;
     var best = null;
-    for (var rt = 0; rt < rotList.length; rt++) {   // 必须四个角度都试，不能一有结果就停
+    for (var rt = 0; rt < 4; rt++) {
+      var rot4 = rt * 90;
       try {
         await eda.sch_SourcePrimitiveComponent.remove({
           projectId: ID.projectId, schematicName: ID.schematicName,
@@ -279,38 +210,27 @@ if (DESIGN.autoPlace === true) {
       var put4 = await eda.sch_SourcePrimitiveComponent.add({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
         libraryUuid: dev4.libraryUuid, name: dev4.name,
-        x: cx4, y: cy4, designator: cap4.designator, rotation: rotList[rt]
+        x: cx4, y: cy4, designator: cap4.designator, rotation: rot4
       });
-      if (!put4 || !put4.ok) fail('autoPlace ' + cap4.designator, JSON.stringify(put4 && put4.error));
+      if (!put4 || !put4.ok) continue;
       old4.primitiveId = put4.value.primitiveId;
-
       var g4 = await eda.sch_SourcePin.getGeometry({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
         primitiveId: old4.primitiveId
       });
       var pl4 = g4 && g4.ok ? (g4.value || []) : [];
-      var supPin4 = null, gndPin4 = null;
+      var sup4 = null, gnd4 = null;
       for (var p4 = 0; p4 < pl4.length; p4++) {
-        var n4 = (cap4.nets[pl4[p4].pinNumber]) || '';
-        if (ORTHO.netClass(n4) === 'ground') gndPin4 = pl4[p4];
-        else supPin4 = pl4[p4];
+        var n4 = cap4.nets[pl4[p4].pinNumber] || '';
+        if (ORTHO.netClass(n4) === 'ground') gnd4 = pl4[p4]; else sup4 = pl4[p4];
       }
-      if (!supPin4 || !gndPin4) continue;
-
-      // 电源脚必须朝着芯片那一侧，否则导线要横穿电容本体
-      // 朝向硬判据：本体是竖的就要求两脚同 x，横的就要求两脚同 y。
-      // 不靠"这个库 0603 的 0 度是竖还是横"这种约定（已经错过两次）。
-      var pinsVertical = Math.abs(supPin4.x - gndPin4.x) < 1;
-      var orientOk = (pinsVertical === vertical);
-      var d4 = Math.abs(supPin4.x - target.x) + Math.abs(supPin4.y - target.y) +
-               (orientOk ? 0 : 100000);
-      if (!best || d4 < best.dist) {
-        best = { dist: d4, rot: rotList[rt], sup: supPin4, gnd: gndPin4, pins: pl4, x: cx4, y: cy4 };
-      }
+      if (!sup4 || !gnd4) continue;
+      // 要求：竖放（两脚同 x）且电源脚在上
+      var okOrient = Math.abs(sup4.x - gnd4.x) < 1 && sup4.y > gnd4.y;
+      if (okOrient) { best = { rot: rot4, pins: pl4, x: cx4, y: cy4 }; break; }
     }
+    if (!best) { out.autoPlace.unplaced = (out.autoPlace.unplaced || []).concat(cap4.designator); continue; }
 
-    if (!best) { continue; }
-    // 用选中的那一次（最后一轮已按 best 的旋转放好？不一定）——重放一次固定旋转
     try {
       await eda.sch_SourcePrimitiveComponent.remove({
         projectId: ID.projectId, schematicName: ID.schematicName,
@@ -338,14 +258,6 @@ if (DESIGN.autoPlace === true) {
       pinMap[cap4.designator + '.' + pl5[p5].pinNumber] = { x: pl5[p5].x, y: pl5[p5].y };
     }
     out.autoPlace.moves.push({ designator: cap4.designator, to: [best.x, best.y], rotation: best.rot });
-    out.capWiring.push({
-      designator: cap4.designator,
-      hostRef: host.hostRef,
-      net: String(host.net),
-      lead: LEAD,
-      dir: hdir,
-      shiftY: (cy4 - hp.y)
-    });
   }
 
   out.pinMap = pinMap;

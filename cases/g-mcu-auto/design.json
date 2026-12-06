@@ -1,6 +1,6 @@
 {
   "title": "stm32f103rct6-minsys-auto",
-  "description": "STM32F103RCT6 最小系统全自动：电容成列、电源/地挂符号、单根信号线 + PCB 布通",
+  "description": "STM32F103RCT6 最小系统：梳齿画法（等长直柱 + 竖排标签 + 独立去耦列）",
   "powerFlags": true,
   "autoPlace": true,
   "autoRoute": true,
@@ -55,8 +55,9 @@
     {
       "designator": "R1",
       "lcsc": "C25804",
-      "x": 500,
-      "y": 620
+      "x": 565,
+      "y": 600,
+      "rotation": 270
     }
   ],
   "wires": [
