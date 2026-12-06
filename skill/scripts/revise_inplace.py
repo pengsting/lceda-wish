@@ -1,0 +1,546 @@
+"""在原地改已有原理图：读全图 -> 按修改单改图元 -> save -> 重开核验。
+
+为什么要有这个脚本：生成器只负责"从零画一块板"，而真实迭代是"你指出图上某处不对，
+我在同一张图上改"。以前每轮都新建工程（preston-...-auto-3/4/5...），工程 UUID 变、
+账本对不上，也不是评委说的"在一个工程里修改"。
+
+实测结论（2026-12-06）：`SCH_Document.save()` 在无头会话下**确实会落盘**，
+但文档自己声明"可能返回 true 而未真正落盘"，所以本脚本从不相信返回值，
+只认两件事：① 关会话后 .esch2 的 md5 变了；② 重开会话后读到的是新值。
+
+用法:
+    # 看当前图里有什么（只读，不改）
+    python revise_inplace.py --name preston-stm32f103rct6-minsys-auto-33 --list
+
+    # 按修改单改（同一工程原地改）
+    python revise_inplace.py --name preston-... --patch fix.json --render out.png
+
+    # 直接给 ops
+    python revise_inplace.py --name preston-... --ops '[{"op":"shift","designator":"R1","dx":40}]'
+
+修改单格式:
+    {"ops": [
+      {"op": "move",   "designator": "R1", "x": 605, "y": 600},
+      {"op": "shift",  "designator": "C3", "dx": 0, "dy": -60},
+      {"op": "rotate", "designator": "C3", "rotation": 180},
+      {"op": "remove_component", "designator": "C4"},
+      {"op": "add_component", "designator": "C5", "lcsc": "C14663", "x": 400, "y": 300, "rotation": 90},
+      {"op": "add_wire", "net": "GND", "line": [545, 275, 545, 240]},
+      {"op": "remove_wire", "net": "GND", "line": [545, 275, 545, 240]},
+      {"op": "add_label", "net": "+3V3", "x": 675, "y": 215, "rotation": 90},
+      {"op": "add_flag", "type": "Ground", "net": "GND", "x": 545, "y": 240, "rotation": 270},
+      {"op": "remove_flag", "net": "GND", "x": 545, "y": 240}
+    ]}
+
+退出码: 0 通过 / 1 判定失败 / 2 环境或入参问题 / 3 会话执行失败
+
+坐标注意：原理图坐标为整数单位，**+y 朝上**。
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import lceda_cli
+import preflight
+
+TEMPLATE = os.path.join(HERE, "js", "revise_inplace.js.tmpl")
+
+OPS_TOUCHING_WIRES = ("add_wire", "remove_wire")
+OPS_TOUCHING_FLAGS = ("add_flag", "remove_flag")
+OPS_TOUCHING_LABELS = ("add_label", "remove_label")
+
+
+def project_root():
+    return os.path.join(os.path.expanduser("~"), "Documents", "LCEDA-Pro", "projects")
+
+
+def resolve_project(name=None, path=None):
+    if path:
+        return os.path.abspath(path)
+    if not name:
+        return None
+    proj_dir = os.path.join(project_root(), name)
+    eprj = glob.glob(os.path.join(proj_dir, "*.eprj3"))
+    return eprj[0] if eprj else None
+
+
+def sch_file(proj_path):
+    files = glob.glob(os.path.join(os.path.dirname(proj_path), "sch", "*", "P*.esch2"))
+    return files[0] if files else None
+
+
+def digest(path):
+    if not path or not os.path.exists(path):
+        return None
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def render_js(payload):
+    with open(TEMPLATE, encoding="utf-8") as f:
+        return f.read().replace("__PATCH_JSON__", json.dumps(payload, ensure_ascii=False))
+
+
+def invoke(session, payload, timeout=600):
+    fd, path = tempfile.mkstemp(suffix=".js", prefix="revise_")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(render_js(payload))
+        return lceda_cli.invoke(session, path, timeout=timeout)
+    finally:
+        os.unlink(path)
+
+
+# ---------------- 快照与比对 ----------------
+
+def index_comps(snap):
+    return {c["designator"]: c for c in (snap.get("components") or [])}
+
+
+def wire_key(w):
+    return (w.get("net") or "", tuple(w.get("line") or []))
+
+
+def el_key(e):
+    return (e.get("net") or "", round(float(e.get("x") or 0), 2), round(float(e.get("y") or 0), 2))
+
+
+def verify_touched(ops, after):
+    """逐条核对修改意图是否真的落在图上。"""
+    comps = index_comps(after)
+    wires = [(w.get("net") or "", tuple(w.get("line") or [])) for w in (after.get("wires") or [])]
+    flags = [el_key(f) for f in (after.get("flags") or [])]
+    labels = [el_key(l) for l in (after.get("labels") or [])]
+    problems, notes = [], []
+
+    def near(a, b, tol=0.51):
+        return a is not None and b is not None and abs(float(a) - float(b)) < tol
+
+    for rec in ops:
+        if not rec.get("ok"):
+            problems.append(f"第 {rec.get('index')} 条 ({rec.get('op')}) 执行失败：{rec.get('detail')}")
+            continue
+        op = rec.get("op")
+        d = rec.get("detail") or {}
+
+        if op in ("move", "shift"):
+            c = comps.get(d.get("designator"))
+            if not c:
+                problems.append(f"{d.get('designator')} 改后不见了")
+            elif not (near(c["x"], d["to"][0]) and near(c["y"], d["to"][1])):
+                problems.append(f"{d['designator']} 期望落在 {d['to']}，实际 {c['x']},{c['y']}")
+
+        elif op == "rotate":
+            c = comps.get(d.get("designator"))
+            if not c or (c.get("rotation") or 0) % 360 != (d["to"] or 0) % 360:
+                problems.append(f"{d.get('designator')} 期望旋转 {d['to']}，实际 {c and c.get('rotation')}")
+
+        elif op in ("move_label", "move_flag"):
+            pool = (after.get("labels") if op == "move_label" else after.get("flags")) or []
+            okp = any(n == d.get("net") and near(x, d["to"][0]) and near(y, d["to"][1]) for n, x, y in
+                      [(e.get("net"), e.get("x"), e.get("y")) for e in pool])
+            if not okp:
+                problems.append(f"{op} 未生效：{d.get('net')} 期望 {d['to']}")
+            else:
+                notes.append(f"挪动 {d.get('net')} {d.get('from')} -> {d['to']}")
+
+        elif op == "remove_component":
+            if d.get("designator") in comps:
+                problems.append(f"{d.get('designator')} 应当已删除，但仍存在")
+
+        elif op == "add_component":
+            c = comps.get(d.get("designator"))
+            if not c:
+                problems.append(f"{d.get('designator')} 未出现在图上")
+            else:
+                notes.append(f"新增 {d['designator']} @ {c['x']},{c['y']}")
+
+        elif op == "add_wire":
+            if (d.get("net"), tuple(d.get("line") or [])) not in wires:
+                problems.append(f"新增导线未在图上找到：{d.get('net')} {d.get('line')}")
+            else:
+                notes.append(f"新增导线 {d.get('net')} {d.get('line')}")
+
+        elif op == "remove_wire":
+            if (d.get("net"), tuple(d.get("line") or [])) in wires:
+                problems.append(f"导线应当已删除，但仍存在：{d.get('net')} {d.get('line')}")
+
+        elif op == "add_label":
+            if not any(n == d.get("net") and near(x, d.get("x")) and near(y, d.get("y")) for n, x, y in labels):
+                problems.append(f"网络标签未找到：{d.get('net')} @ {d.get('x')},{d.get('y')}")
+            else:
+                notes.append(f"新增标签 {d.get('net')} @ {d.get('x')},{d.get('y')}")
+
+        elif op == "add_flag":
+            if not any(n == d.get("net") and near(x, d.get("x")) and near(y, d.get("y")) for n, x, y in flags):
+                problems.append(f"网络符号未找到：{d.get('net')} @ {d.get('x')},{d.get('y')}")
+            else:
+                notes.append(f"新增符号 {d.get('type')} {d.get('net')} @ {d.get('x')},{d.get('y')}")
+
+    return problems, notes
+
+
+def verify_untouched(ops, before, after):
+    """没有被点名的图元必须一动不动，这是"只改我说的那处"的硬判据。"""
+    problems = []
+
+    touched_comp = {o["designator"] for o in ops
+                    if o.get("op") in ("move", "shift", "rotate", "mirror", "remove_component", "add_component")
+                    and o.get("designator")}
+
+    b, a = index_comps(before), index_comps(after)
+    for des, c in b.items():
+        if des in touched_comp:
+            continue
+        n = a.get(des)
+        if not n:
+            problems.append(f"未点名的器件 {des} 消失了")
+        elif (abs(n["x"] - c["x"]) > 0.51 or abs(n["y"] - c["y"]) > 0.51
+              or (n.get("rotation") or 0) != (c.get("rotation") or 0)
+              or bool(n.get("mirror")) != bool(c.get("mirror"))):
+            problems.append(f"未点名的器件 {des} 被移动/旋转了："
+                            f"{c['x']},{c['y']},rot{c.get('rotation')} -> {n['x']},{n['y']},rot{n.get('rotation')}")
+
+    if not any(o.get("op") in OPS_TOUCHING_WIRES for o in ops):
+        bw = sorted(wire_key(w) for w in (before.get("wires") or []))
+        aw = sorted(wire_key(w) for w in (after.get("wires") or []))
+        if bw != aw:
+            problems.append(f"未点名导线却发生变化：改前 {len(bw)} 条 / 改后 {len(aw)} 条")
+
+    if not any(o.get("op") in OPS_TOUCHING_FLAGS for o in ops):
+        bf = sorted(el_key(f) for f in (before.get("flags") or []))
+        af = sorted(el_key(f) for f in (after.get("flags") or []))
+        if bf != af:
+            problems.append(f"未点名网络符号却发生变化：改前 {len(bf)} 个 / 改后 {len(af)} 个")
+
+    # 导线自带一份 net 标签（EDA 会为导线组生成 NET 属性），换线必然引起标签增减。
+    # 所以只要本次动了导线，就不拿标签集合当"未授权改动"的证据，
+    # 网络本身是否安全交给第 4 条（网表比对）。
+    touched_wires = any(o.get("op") in OPS_TOUCHING_WIRES for o in ops)
+    if not touched_wires and not any(o.get("op") in OPS_TOUCHING_LABELS for o in ops):
+        bl = sorted(el_key(l) for l in (before.get("labels") or []))
+        al = sorted(el_key(l) for l in (after.get("labels") or []))
+        if bl != al:
+            problems.append(f"未点名网络标签却发生变化：改前 {len(bl)} 个 / 改后 {len(al)} 个")
+
+    return problems
+
+
+def parse_nets(text):
+    """把 Protel2 网表读成 {net: sorted(pins)}，忽略空白与注释。"""
+    nets, cur, inside = {}, None, False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == "(":
+            inside = True
+            continue
+        if line == ")":
+            inside = False
+            cur = None
+            continue
+        if not inside:
+            continue
+        if cur is None:
+            cur = line.strip()
+            nets[cur] = []
+        else:
+            nets[cur].append(line)
+    return {k: sorted(v) for k, v in nets.items()}
+
+
+def canon(snap):
+    """给快照算一个可比较的规范化串，用来判断"这次到底有没有真的改动"。"""
+    comps = sorted((c.get("designator"), round(float(c.get("x") or 0), 2), round(float(c.get("y") or 0), 2),
+                    int(c.get("rotation") or 0), bool(c.get("mirror")))
+                   for c in (snap.get("components") or []))
+    wires = sorted(wire_key(w) for w in (snap.get("wires") or []))
+    flags = sorted(el_key(f) for f in (snap.get("flags") or []))
+    labels = sorted(el_key(l) for l in (snap.get("labels") or []))
+    return (comps, wires, flags, labels)
+
+
+def summarize(snap):
+    comps = snap.get("components") or []
+    return {
+        "components": len(comps),
+        "wires": len(snap.get("wires") or []),
+        "flags": len(snap.get("flags") or []),
+        "labels": len(snap.get("labels") or []),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="原地改已有原理图（同一工程内修改）")
+    ap.add_argument("--name", help="工程目录名（默认在 Documents/LCEDA-Pro/projects 下找）")
+    ap.add_argument("--project", help=".eprj3 完整路径，优先于 --name")
+    ap.add_argument("--patch", help="修改单 JSON 文件")
+    ap.add_argument("--ops", help="直接给 ops JSON 数组")
+    ap.add_argument("--list", action="store_true", help="只读：列出当前图上的器件/导线/符号/标签")
+    ap.add_argument("--report", help="把修改前后快照写成 JSON")
+    ap.add_argument("--render", help="改完渲染整页 PNG 到该路径")
+    ap.add_argument("--zoom", help="局部放大区域 x1,y1,x2,y2（原理图坐标），配合 --zoom-out 输出") 
+    ap.add_argument("--zoom-out", help="局部放大图的输出路径")
+    ap.add_argument("--no-backup", action="store_true", help="不备份 .esch2（默认会备份）")
+    ap.add_argument("--timeout", type=int, default=600)
+    args = ap.parse_args()
+
+    ok, info = preflight.check()
+    if not ok:
+        print("环境不满足:", info)
+        return 2
+
+    proj = resolve_project(args.name, args.project)
+    if not proj or not os.path.exists(proj):
+        root = project_root()
+        names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(root, "*")) if os.path.isdir(p))
+        print("找不到工程。可用工程：")
+        for n in names[:20]:
+            print("  -", n)
+        return 2
+
+    ops = []
+    payload_meta = {}
+    warnings_nets = []
+    if args.patch:
+        with open(args.patch, encoding="utf-8") as f:
+            payload = json.load(f)
+        payload_meta = payload
+        ops = payload.get("ops") or []
+    elif args.ops:
+        ops = json.loads(args.ops)
+
+    if args.list and not ops:
+        pass
+    elif not ops:
+        print("没有给出任何修改（--patch / --ops），也不在 --list 模式。")
+        return 2
+
+    ef = sch_file(proj)
+    if not ef:
+        print("工程里找不到 .esch2 源文件：", proj)
+        return 2
+
+    print(f"工程    : {os.path.basename(os.path.dirname(proj))}")
+    print(f"源文件  : {ef}")
+
+    if not args.no_backup and ops:
+        bdir = os.path.join(os.path.dirname(proj), ".wish-backup")
+        os.makedirs(bdir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        bpath = os.path.join(bdir, f"{os.path.basename(ef)}.{stamp}.bak")
+        shutil.copy2(ef, bpath)
+        print(f"已备份  : {bpath}")
+
+    before_hash = digest(ef)
+
+    zoom = None
+    if args.zoom:
+        try:
+            zoom = [float(v) for v in args.zoom.split(",")]
+        except ValueError:
+            print("--zoom 需要 x1,y1,x2,y2")
+            return 2
+    payload = {"ops": ops, "dryRun": bool(args.list and not ops), "render": bool(args.render)}
+    if zoom:
+        payload["zoomRegion"] = zoom
+    if args.list:
+        payload["render"] = True   # 只读模式也要出图，否则没法判断"现在长什么样"
+        payload["pins"] = True     # 列出每个器件的引脚坐标，改线时不用靠猜
+    session = None
+    try:
+        session = lceda_cli.open_session(path=proj, headless=True)
+        result = invoke(session, payload, timeout=args.timeout)
+    except Exception as exc:
+        print(f"\n会话执行失败: {exc}")
+        return 3
+    finally:
+        if session:
+            lceda_cli.close_session(session)
+
+    if not isinstance(result, dict) or result.get("error"):
+        print("\n执行返回异常:", json.dumps(result, ensure_ascii=False)[:800])
+        return 3
+
+    before = result.get("before") or {}
+    after = result.get("after") or {}
+
+    # ---- 只读模式：把当前图打印出来，供人/模型决定改哪里
+    if args.list and not ops:
+        print("\n--- 当前图上的器件 ---")
+        for c in before.get("components") or []:
+            print(f"  {str(c.get('designator')):<5} x={c.get('x'):<7} y={c.get('y'):<7} "
+                  f"rot={str(c.get('rotation')):<4} id={c.get('primitiveId')}")
+        for c in before.get("components") or []:
+            pl = c.get("pins") or []
+            if not pl:
+                continue
+            print(f"  {c['designator']} 引脚 {len(pl)} 个：")
+            for q in pl[:8]:
+                print(f"     {q['number']:<3} {q['name']:<10} ({q['x']},{q['y']})")
+        print(f"\n--- 导线 {len(before.get('wires') or [])} 条 ---")
+        for w in (before.get("wires") or [])[:40]:
+            print(f"  {str(w.get('net')):<8} {w.get('line')}")
+        print(f"\n--- 网络符号 {len(before.get('flags') or [])} 个 ---")
+        for f in (before.get("flags") or [])[:40]:
+            print(f"  {str(f.get('net')):<8} @ ({f.get('x')},{f.get('y')}) rot={f.get('rotation')}")
+        print(f"\n--- 网络标签 {len(before.get('labels') or [])} 个 ---")
+        for l in (before.get("labels") or [])[:40]:
+            print(f"  {str(l.get('net')):<8} '{l.get('text')}' @ ({l.get('x')},{l.get('y')}) rot={l.get('rotation')}")
+        if args.report:
+            with open(args.report, "w", encoding="utf-8") as f:
+                json.dump({"mode": "list", "snapshot": before}, f, ensure_ascii=False, indent=1)
+            print(f"\n快照已写入 {args.report}")
+        if args.render and result.get("renderB64"):
+            import base64
+            raw = base64.b64decode(result["renderB64"])
+            out_path = os.path.abspath(args.render)
+            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+            with open(out_path, "wb") as f:
+                f.write(raw)
+            print(f"渲染图    : {out_path}  ({len(raw)} 字节)")
+        elif args.render:
+            print(f"渲染图未取到：{result.get('renderErr') or '无返回'}")
+        if args.zoom and result.get("zoomB64"):
+            import base64
+            raw = base64.b64decode(result["zoomB64"])
+            zp = os.path.abspath(args.zoom_out or (os.path.splitext(args.render or "zoom.png")[0] + "_zoom.png"))
+            with open(zp, "wb") as f:
+                f.write(raw)
+            print(f"局部放大  : {zp}  ({len(raw)} 字节)")
+        elif args.zoom:
+            print(f"局部放大未取到：{result.get('zoomErr') or '无返回'}")
+        return 0
+
+    # ---- 改完：先看落盘证据，再重开核验
+    after_hash = digest(ef)
+    disk_changed = before_hash != after_hash
+
+    session2 = None
+    reopened = None
+    try:
+        session2 = lceda_cli.open_session(path=proj, headless=True)
+        rp = {"ops": [], "dryRun": True, "render": bool(args.render)}
+        if zoom:
+            rp["zoomRegion"] = zoom
+        reopened = invoke(session2, rp, timeout=args.timeout)
+    except Exception as exc:
+        print(f"重开核验失败: {exc}")
+    finally:
+        if session2:
+            lceda_cli.close_session(session2)
+
+    persisted = (reopened or {}).get("before") or {}
+
+    problems, notes = [], []
+
+    for rec in result.get("ops") or []:
+        if not rec.get("ok"):
+            problems.append(f"第 {rec.get('index')} 条 ({rec.get('op')}) 失败：{rec.get('detail')}")
+
+    # 期望值只认重开后的状态：那次读到的才是真落盘内容
+    tv, tn = verify_touched(result.get("ops") or [], persisted)
+    problems.extend(tv)
+    notes.extend(tn)
+
+    effective = bool(ops) and canon(before) != canon(persisted)
+    if ops and effective and not disk_changed:
+        problems.append("文件 md5 未变化 —— save() 没有真正落盘")
+    if ops and not effective:
+        print("\n注：图上已是目标状态，本次没有产生实际改动（可以安全重复执行）")
+
+    # 网表比对：挪标签/挪符号最容易"看着只是移了一下，其实网络断了"
+    nb = parse_nets(result.get("netlistBefore"))
+    na = parse_nets((reopened or {}).get("netlistAfter") or result.get("netlistAfter"))
+    if ops and (nb or na):
+        if nb != na:
+            if (payload_meta.get("allowNetChange") is True):
+                warnings_nets.append("网表发生变化（修改单已声明 allowNetChange）")
+            else:
+                only = []
+                for k in sorted(set(nb) | set(na)):
+                    if nb.get(k) != na.get(k):
+                        only.append(f"{k}: {nb.get(k)} -> {na.get(k)}")
+                problems.append("网表被改动（若确实要改网络，请在修改单里写 allowNetChange: true）："
+                                + "；".join(only[:3]))
+        else:
+            print("\n=== 网表 ===\n  未变化：" + str(len(na)) + " 个网络（" + ", ".join(sorted(na)[:6]) + "）")
+    problems.extend(verify_untouched(ops, before, persisted))
+
+    print("\n=== 修改明细 ===")
+    for rec in result.get("ops") or []:
+        flag = "OK " if rec.get("ok") else "FAIL"
+        print(f"  [{flag}] #{rec.get('index')} {rec.get('op')}  {json.dumps(rec.get('detail'), ensure_ascii=False)}")
+
+    print("\n=== 落盘证据 ===")
+    print(f"  文件 md5  : {before_hash[:12]} -> {after_hash[:12]}  ({'已变化' if disk_changed else '未变化'})")
+    print(f"  save 返回 : {json.dumps(result.get('save'), ensure_ascii=False)}")
+    print(f"  改前/改后 : {summarize(before)} -> {summarize(persisted)}")
+
+    if notes:
+        print("\n=== 生效项 ===")
+        for n in notes[:20]:
+            print("  +", n)
+
+    if args.render and (reopened or {}).get("renderB64"):
+        import base64
+        raw = base64.b64decode(reopened["renderB64"])
+        out_path = os.path.abspath(args.render)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(raw)
+        print(f"\n渲染图    : {out_path}  ({len(raw)} 字节)")
+    elif args.render:
+        print(f"\n渲染图未取到：{(reopened or {}).get('renderErr') or '无返回'}")
+
+    if args.zoom and (reopened or {}).get("zoomB64"):
+        import base64
+        raw = base64.b64decode(reopened["zoomB64"])
+        zp = os.path.abspath(args.zoom_out or (os.path.splitext(args.render or "zoom.png")[0] + "_zoom.png"))
+        with open(zp, "wb") as f:
+            f.write(raw)
+        print(f"局部放大  : {zp}  ({len(raw)} 字节)")
+    elif args.zoom:
+        print(f"局部放大未取到：{(reopened or {}).get('zoomErr') or '无返回'}")
+
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as f:
+            json.dump({
+                "project": proj,
+                "ops": ops,
+                "opResults": result.get("ops"),
+                "save": result.get("save"),
+                "diskChanged": disk_changed,
+                "before": before,
+                "afterInSession": after,
+                "afterReopened": persisted,
+            }, f, ensure_ascii=False, indent=1)
+        print(f"报告      : {args.report}")
+
+    print("\n=== 判定 ===")
+    if problems:
+        print("FAIL")
+        for p in problems[:12]:
+            print("  -", p)
+        return 1
+    print("PASS：同一工程内原地修改，未授权区域零改动，改动已落盘并在重开后仍生效")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

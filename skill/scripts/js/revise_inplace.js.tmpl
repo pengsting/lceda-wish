@@ -1,0 +1,411 @@
+var PATCH = __PATCH_JSON__;
+
+var out = { steps: [], ops: [], before: null, after: null, save: null, error: null };
+
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
+function delay(ms, tag) {
+  return new Promise(function (r) { eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, r); });
+}
+function r2(v) { return Math.round(v * 100) / 100; }
+
+// 导线的 line 有两种写法：Array<number> 扁平 / Array<Array<number>> 点对。
+// 读回来的是点对形式，直接 r2 会把 [x,y] 变 NaN（早期版本就栽在这里，线全成 [null,null]）。
+function flatLine(raw) {
+  var out = [];
+  if (!Array.isArray(raw)) return out;
+  for (var i = 0; i < raw.length; i++) {
+    var it = raw[i];
+    if (Array.isArray(it)) { out.push(r2(it[0]), r2(it[1])); }
+    else if (typeof it === 'number') { out.push(r2(it)); }
+  }
+  return out;
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(1200, 'init');
+
+var boards = [];
+for (var a = 0; a < 8; a++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(got) && got.length) { boards = got; break; }
+  await delay(700, 'board-wait');
+}
+var board = null;
+for (var b = 0; b < boards.length; b++) {
+  if (boards[b].schematic) { board = boards[b]; break; }
+}
+if (!board) return JSON.stringify({ error: '工程里没有原理图' });
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var p = 0; p < pages.length; p++) {
+  if (pages[p].parentSchematicUuid === board.schematic.uuid) { page = pages[p]; break; }
+}
+if (!page) fail('page', '原理图没有图页');
+
+var ID = {
+  projectId: board.parentProjectUuid,
+  schematicName: board.schematic.name,
+  pageName: page.name
+};
+out.steps.push('工程=' + board.name + ' 图页=' + page.name);
+
+// 读已有工程的三步门禁：openDocument -> 图页就绪 -> 全文档一致。缺一步就静默返回空
+var tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (!tab) fail('openDoc', '打开原理图失败');
+await eda.dmt_EditorControl.waitForDocumentReady(tab);
+await eda.sch_Document.waitForAllDocsConsistent();
+
+var BIG = { minX: -100000, minY: -100000, maxX: 100000, maxY: 100000 };
+
+async function readAll() {
+  // 区域查询是异步刷新的：刚打开/刚保存时可能返回空数组而不报错（静默空）。
+  // 图里明明有东西却读到 0 条，就重试；这不是"工程是空的"。
+  var list = [];
+  for (var att = 0; att < 6; att++) {
+    var r = await eda.sch_Document.getElementsInRegion({
+      projectId: ID.projectId,
+      schematicName: ID.schematicName,
+      pageName: ID.pageName,
+      region: BIG
+    });
+    if (!r || !r.ok) fail('elements', JSON.stringify(r && r.error));
+    list = r.value || [];
+    if (list.length) break;
+    await delay(1200, 'retry-elements-' + att);
+  }
+  var comps = [], wires = [], flags = [], labels = [];
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (e.type === 'Component') {
+      comps.push({
+        designator: e.designator, primitiveId: e.primitiveId,
+        x: r2(e.x), y: r2(e.y), rotation: e.rotation || 0, mirror: !!e.mirror
+      });
+    } else if (e.type === 'Wire') {
+      wires.push({ primitiveId: e.primitiveId, net: e.net, line: flatLine(e.line) });
+    } else if (e.type === 'NetFlag') {
+      flags.push({ primitiveId: e.primitiveId, net: e.net, x: r2(e.x), y: r2(e.y), rotation: e.rotation || 0 });
+    } else if (e.type === 'NetLabel') {
+      labels.push({ primitiveId: e.primitiveId, net: e.net, text: e.text, x: r2(e.x), y: r2(e.y), rotation: e.rotation || 0 });
+    }
+  }
+  comps.sort(function (m, n) { return String(m.designator).localeCompare(String(n.designator)); });
+
+  // 需要引脚坐标时逐个回读（引脚是改线的前提，猜坐标会连错网络）
+  if (PATCH.pins) {
+    for (var ci = 0; ci < comps.length; ci++) {
+      var g = await eda.sch_SourcePin.getGeometry({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: comps[ci].primitiveId
+      });
+      var arr = (g && g.ok) ? (g.value || []) : [];
+      comps[ci].pins = arr.map(function (q) {
+        return { number: q.pinNumber, name: q.pinName || q.name || '', x: r2(q.x), y: r2(q.y) };
+      });
+    }
+  }
+
+  return { components: comps, wires: wires, flags: flags, labels: labels, total: list.length };
+}
+
+out.before = await readAll();
+out.netlistBefore = await readNetlist();
+out.steps.push('改前：器件 ' + out.before.components.length + ' / 导线 ' + out.before.wires.length +
+  ' / 符号 ' + out.before.flags.length + ' / 标签 ' + out.before.labels.length);
+
+
+function pickOne(pool, op) {
+  // 选择顺序：primitiveId > from 坐标 > x/y 精确命中 > 同网络里"离目标最近"那个。
+  // 最后一条是为了让"挪到某处"这种写法能成立（此时 x/y 是目的地，不是原址），
+  // 但绝不静默：调用方会把 from/to 一起回报，人选错了一眼能看出。
+  var sx = (op.from && op.from.length === 2) ? op.from[0] : op.x;
+  var sy = (op.from && op.from.length === 2) ? op.from[1] : op.y;
+  var byId = null, exact = [], byNet = [];
+  for (var i = 0; i < pool.length; i++) {
+    var it = pool[i];
+    if (op.primitiveId && it.primitiveId === op.primitiveId) { byId = it; break; }
+    if (op.net && it.net !== op.net) continue;
+    byNet.push(it);
+    if (sx !== undefined && sy !== undefined &&
+        Math.abs(it.x - sx) < 0.6 && Math.abs(it.y - sy) < 0.6) exact.push(it);
+  }
+  if (byId) return byId;
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) throw new Error('有 ' + exact.length + ' 个元素落在同一坐标，请给 primitiveId');
+  if (!byNet.length) return null;
+  var best = null, bd = Infinity;
+  for (var j = 0; j < byNet.length; j++) {
+    var d = Math.abs(byNet[j].x - sx) + Math.abs(byNet[j].y - sy);
+    if (d < bd) { bd = d; best = byNet[j]; }
+  }
+  // 就近不是"随便是谁"：离得太远说明选错了对象（曾经把左边的标签挪到了右边），直接报错并列出候选
+  var lim = (op.nearLimit === undefined ? 80 : op.nearLimit);
+  if (best && bd > lim) {
+    var cands = byNet.map(function (it) { return '(' + it.x + ',' + it.y + ')'; }).slice(0, 6).join(' ');
+    throw new Error('同网络最近的元素也在 ' + Math.round(bd) + ' 单位外（阈值 ' + lim +
+      '），拒绝猜。候选坐标：' + cands + '；请用 from / primitiveId 指定');
+  }
+  return best;
+}
+
+async function readNetlist() {
+  try {
+    var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+    if (!nf) return null;
+    return String((await nf.text()) || '');
+  } catch (e) { return null; }
+}
+
+function findComp(des) {
+  for (var i = 0; i < out.before.components.length; i++) {
+    if (out.before.components[i].designator === des) return out.before.components[i];
+  }
+  return null;
+}
+
+// ---- 逐条执行修改单。每条都独立记账，一条失败不影响其余，最后统一判定
+for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
+  var op = PATCH.ops[oi];
+  var rec = { index: oi, op: op.op, ok: false, detail: null };
+  try {
+    if (op.op === 'move' || op.op === 'shift') {
+      var c0 = findComp(op.designator);
+      if (!c0) throw new Error('找不到器件 ' + op.designator);
+      var nx = (op.x !== undefined) ? op.x : c0.x + (op.dx || 0);
+      var ny = (op.y !== undefined) ? op.y : c0.y + (op.dy || 0);
+      var u1 = await eda.sch_SourcePrimitiveComponent.update({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: c0.primitiveId, x: nx, y: ny
+      });
+      if (!u1 || !u1.ok) throw new Error(JSON.stringify(u1 && u1.error));
+      rec.detail = { designator: op.designator, from: [c0.x, c0.y], to: [nx, ny] };
+
+    } else if (op.op === 'rotate') {
+      var c1 = findComp(op.designator);
+      if (!c1) throw new Error('找不到器件 ' + op.designator);
+      var rot = (op.rotation !== undefined) ? op.rotation : (c1.rotation + (op.by || 90)) % 360;
+      var u2 = await eda.sch_SourcePrimitiveComponent.update({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: c1.primitiveId, x: c1.x, y: c1.y, rotation: rot
+      });
+      if (!u2 || !u2.ok) throw new Error(JSON.stringify(u2 && u2.error));
+      rec.detail = { designator: op.designator, from: c1.rotation, to: rot };
+
+    } else if (op.op === 'mirror') {
+      var c1b = findComp(op.designator);
+      if (!c1b) throw new Error('找不到器件 ' + op.designator);
+      var u2b = await eda.sch_SourcePrimitiveComponent.update({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: c1b.primitiveId, x: c1b.x, y: c1b.y, mirror: !!op.mirror
+      });
+      if (!u2b || !u2b.ok) throw new Error(JSON.stringify(u2b && u2b.error));
+      rec.detail = { designator: op.designator, mirror: !!op.mirror };
+
+    } else if (op.op === 'remove_component') {
+      var c2 = findComp(op.designator);
+      if (!c2) throw new Error('找不到器件 ' + op.designator);
+      var d1 = await eda.sch_SourcePrimitiveComponent.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: c2.primitiveId
+      });
+      if (d1 && d1.ok === false) throw new Error(JSON.stringify(d1.error));
+      rec.detail = { designator: op.designator };
+
+    } else if (op.op === 'add_component') {
+      var dev = await eda.lib_Device.getByLcscIds(op.lcsc);
+      if (!dev) throw new Error('库里找不到 ' + op.lcsc);
+      var ad1 = await eda.sch_SourcePrimitiveComponent.add({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        libraryUuid: dev.libraryUuid, name: dev.name,
+        x: op.x, y: op.y, designator: op.designator, rotation: op.rotation || 0
+      });
+      if (!ad1 || !ad1.ok) throw new Error(JSON.stringify(ad1 && ad1.error));
+      rec.detail = { designator: op.designator, primitiveId: ad1.value.primitiveId, lcsc: op.lcsc };
+
+    } else if (op.op === 'add_wire') {
+      var w1 = await eda.sch_SourcePrimitiveWire.add({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        line: op.line, net: op.net
+      });
+      if (!w1 || !w1.ok) throw new Error(JSON.stringify(w1 && w1.error));
+      rec.detail = { net: op.net, primitiveId: w1.value.primitiveId, line: op.line };
+
+    } else if (op.op === 'remove_wire') {
+      // 按网络 + 折线完全匹配（坐标允许 0.5 误差），避免误删别的线
+      var hit = null;
+      for (var wi = 0; wi < out.before.wires.length; wi++) {
+        var ww = out.before.wires[wi];
+        if (op.net && ww.net !== op.net) continue;
+        if (op.primitiveId && ww.primitiveId === op.primitiveId) { hit = ww; break; }
+        if (!op.line) continue;
+        if (ww.line.length !== op.line.length) continue;
+        var same = true;
+        for (var li = 0; li < ww.line.length; li++) {
+          if (Math.abs(ww.line[li] - op.line[li]) > 0.5) { same = false; break; }
+        }
+        if (same) { hit = ww; break; }
+      }
+      if (!hit) throw new Error('找不到匹配的导线（net=' + op.net + '）');
+      var dr = await eda.sch_SourcePrimitiveWire.remove({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: hit.primitiveId
+      });
+      if (dr && dr.ok === false) throw new Error(JSON.stringify(dr.error));
+      rec.detail = { net: hit.net, line: hit.line };
+
+    } else if (op.op === 'add_label') {
+      var lb = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        net: op.net, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 90 : op.rotation)
+      });
+      if (!lb || !lb.ok) throw new Error(JSON.stringify(lb && lb.error));
+      rec.detail = { net: op.net, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 90 : op.rotation) };
+
+    } else if (op.op === 'add_flag') {
+      var fl = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        type: op.type === 'Ground' ? 'Ground' : 'Power',
+        net: op.net, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 270 : op.rotation)
+      });
+      if (!fl || !fl.ok) throw new Error(JSON.stringify(fl && fl.error));
+      rec.detail = { net: op.net, type: op.type, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 270 : op.rotation) };
+
+    } else if (op.op === 'move_label') {
+      var tl = pickOne(out.before.labels, op);
+      if (!tl) throw new Error('找不到匹配的网络标签');
+      var ul = await eda.sch_SourcePrimitiveAttribute.updateNetLabel({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: tl.primitiveId, net: op.net || tl.net,
+        x: op.x, y: op.y,
+        rotation: (op.rotation === undefined ? tl.rotation : op.rotation)
+      });
+      if (!ul || !ul.ok) throw new Error(JSON.stringify(ul && ul.error));
+      rec.detail = { net: tl.net, from: [tl.x, tl.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tl.rotation : op.rotation) };
+
+    } else if (op.op === 'move_flag') {
+      var tf = pickOne(out.before.flags, op);
+      if (!tf) throw new Error('找不到匹配的网络符号');
+      var uf = await eda.sch_SourcePrimitiveComponent.update({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        primitiveId: tf.primitiveId, x: op.x, y: op.y,
+        rotation: (op.rotation === undefined ? tf.rotation : op.rotation)
+      });
+      if (!uf || !uf.ok) throw new Error(JSON.stringify(uf && uf.error));
+      rec.detail = { net: tf.net, from: [tf.x, tf.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tf.rotation : op.rotation) };
+
+    } else if (op.op === 'remove_label' || op.op === 'remove_flag') {
+      var pool = (op.op === 'remove_label') ? out.before.labels : out.before.flags;
+      var tgt = pickOne(pool, op);
+      if (!tgt) throw new Error('找不到匹配的' + (op.op === 'remove_label' ? '标签' : '符号'));
+      var dx1;
+      if (op.op === 'remove_label') {
+        dx1 = await eda.sch_SourcePrimitiveAttribute.removeNetLabel({
+          projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+          primitiveId: tgt.primitiveId
+        });
+      } else {
+        dx1 = await eda.sch_SourcePrimitiveComponent.remove({
+          projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+          primitiveId: tgt.primitiveId
+        });
+      }
+      if (dx1 && dx1.ok === false) throw new Error(JSON.stringify(dx1.error));
+      rec.detail = { net: tgt.net, x: tgt.x, y: tgt.y };
+
+    } else {
+      throw new Error('不认识的 op：' + op.op);
+    }
+    rec.ok = true;
+  } catch (e) {
+    rec.ok = false;
+    rec.detail = String(e && e.message);
+  }
+
+  // 每条改完立刻重读，保证后面的 op 基于最新状态（例如先加器件再加线）
+  out.ops.push(rec);
+  await delay(400, 'op-' + oi);
+  out.before = await readAll();
+}
+
+// ---- 保存：只记录返回值，真伪由宿主比对文件哈希
+await delay(600, 'before-save');
+if (PATCH.dryRun || !(PATCH.ops || []).length) {
+  out.save = { skipped: true, reason: PATCH.dryRun ? 'dry-run' : '没有修改' };
+} else {
+  var sv = await eda.sch_Document.save();
+  out.save = { raw: sv, type: typeof sv, ok: !!(sv && (sv.ok === undefined ? sv : sv.ok)) };
+}
+await delay(2200, 'after-save');
+
+out.after = await readAll();
+out.netlistAfter = await readNetlist();
+
+// ---- 局部放大：核对某个小区域（符号朝向、叠字）时，整页图只有几十像素，看不清
+if (PATCH.zoomRegion) {
+  try {
+    var zr = PATCH.zoomRegion;
+    var zres = await eda.sch_Document.renderRegion({
+      projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+      region: { minX: zr[0], minY: zr[1], maxX: zr[2], maxY: zr[3] },
+      width: PATCH.zoomWidth || 1000, format: 'png'
+    });
+    if (zres && zres.ok && zres.value && typeof zres.value.arrayBuffer === 'function') {
+      var zab = await zres.value.arrayBuffer();
+      var zby = new Uint8Array(zab), zbin = '';
+      for (var zi = 0; zi < zby.length; zi += 8192) {
+        zbin += String.fromCharCode.apply(null, zby.subarray(zi, zi + 8192));
+      }
+      out.zoomB64 = btoa(zbin);
+    } else {
+      out.zoomErr = JSON.stringify(zres && zres.error);
+    }
+  } catch (e) { out.zoomErr = String(e && e.message); }
+}
+
+// ---- 渲染整页，方便人直接看图判断（不用打开 EDA）
+if (PATCH.render) {
+  try {
+    var bb = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+    function grow(x, y) {
+      if (typeof x !== 'number' || typeof y !== 'number') return;
+      if (x < bb.minX) bb.minX = x;
+      if (x > bb.maxX) bb.maxX = x;
+      if (y < bb.minY) bb.minY = y;
+      if (y > bb.maxY) bb.maxY = y;
+    }
+    var A0 = out.after;
+    A0.components.forEach(function (c) { grow(c.x, c.y); });
+    A0.flags.forEach(function (f) { grow(f.x, f.y); });
+    A0.labels.forEach(function (l) { grow(l.x, l.y); });
+    A0.wires.forEach(function (w) {
+      for (var i = 0; i + 1 < w.line.length; i += 2) grow(w.line[i], w.line[i + 1]);
+    });
+    var M = PATCH.renderMargin || 140;
+    if (isFinite(bb.minX)) {
+      var rg = { minX: bb.minX - M, minY: bb.minY - M, maxX: bb.maxX + M, maxY: bb.maxY + M };
+      var rr = await eda.sch_Document.renderRegion({
+        projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+        region: rg, width: PATCH.renderWidth || 1800, format: 'png'
+      });
+      if (rr && rr.ok && rr.value && typeof rr.value.arrayBuffer === 'function') {
+        var ab = await rr.value.arrayBuffer();
+        var bytes = new Uint8Array(ab);
+        var bin = '';
+        for (var bi = 0; bi < bytes.length; bi += 8192) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(bi, bi + 8192));
+        }
+        out.renderB64 = btoa(bin);
+        out.renderBytes = bytes.length;
+        out.renderRegion = rg;
+      } else {
+        out.renderErr = JSON.stringify(rr && rr.error);
+      }
+    }
+  } catch (e) { out.renderErr = String(e && e.message); }
+}
+
+out.steps.push('改后：器件 ' + out.after.components.length + ' / 导线 ' + out.after.wires.length +
+  ' / 符号 ' + out.after.flags.length + ' / 标签 ' + out.after.labels.length);
+
+return JSON.stringify(out);

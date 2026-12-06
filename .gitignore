@@ -36,3 +36,7 @@ demo/model.env
 model.env
 _render.png
 out_probe_flag.txt
+cases/*/out/
+_inplace_*.png
+_*.png
+_*.json

@@ -1,0 +1,137 @@
+var DESIGN = __DESIGN_JSON__;
+
+var out = { steps: [], placed: [], flags: [], dirs: [], error: null };
+
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
+function delay(ms, tag) {
+  return new Promise(function (r) { eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, r); });
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(1500, 'init');
+
+var boards = [];
+for (var a = 0; a < 8; a++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(got) && got.length) { boards = got; break; }
+  await delay(800, 'board-wait');
+}
+function pickComplete(list) {
+  for (var i = 0; i < list.length; i++) if (list[i].schematic && list[i].pcb) return list[i];
+  return null;
+}
+var board = pickComplete(boards);
+if (!board) {
+  await eda.dmt_Board.createBoard();
+  await eda.dmt_Project.waitForReady();
+  for (var retry = 0; retry < 6 && !board; retry++) {
+    await delay(1500, 'created');
+    var again = await eda.dmt_Board.getAllBoardsInfo();
+    board = pickComplete(Array.isArray(again) ? again : []);
+  }
+}
+if (!board) return JSON.stringify({ error: '没有板子' });
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var p = 0; p < pages.length; p++) {
+  if (pages[p].parentSchematicUuid === board.schematic.uuid) { page = pages[p]; break; }
+}
+if (!page) fail('page', '没有图页');
+
+var ID = {
+  projectId: board.parentProjectUuid,
+  schematicName: board.schematic.name,
+  pageName: page.name
+};
+
+// 放一个电阻当"基准器件"，确认坐标系方向（电阻 1 脚在上还是下）
+var dev = await eda.lib_Device.getByLcscIds(DESIGN.lcsc);
+if (!dev) return JSON.stringify({ error: '库器件缺失 ' + DESIGN.lcsc });
+var pr = await eda.sch_SourcePrimitiveComponent.add({
+  projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+  libraryUuid: dev.libraryUuid, name: dev.name,
+  x: DESIGN.x, y: DESIGN.y, designator: 'R1', rotation: 0
+});
+if (!pr || !pr.ok) fail('place', JSON.stringify(pr && pr.error));
+var rg = await eda.sch_SourcePin.getGeometry({
+  projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+  primitiveId: pr.value.primitiveId
+});
+out.placed.push({ designator: 'R1', pins: (rg && rg.ok ? rg.value : []).map(function (q) {
+  return { n: q.pinNumber, x: q.x, y: q.y };
+}) });
+
+// 每个旋转角度一根"向右的横线 + 线端地符号"。线端是同样的朝向（向右），
+// 这样图上一个符号本体朝哪，就说明该 rotation 把本体朝哪。
+for (var k = 0; k < 4; k++) {
+  var rot = k * 90;
+  var y0 = DESIGN.baseY - k * 100;
+  var x0 = DESIGN.baseX, x1 = DESIGN.baseX + 60;
+  var w = await eda.sch_SourcePrimitiveWire.add({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    line: [x0, y0, x1, y0], net: 'GND'
+  });
+  if (!w || !w.ok) fail('wire ' + rot, JSON.stringify(w && w.error));
+  var f = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    type: 'Ground', net: 'GND', x: x1, y: y0, rotation: rot
+  });
+  if (!f || !f.ok) fail('flag ' + rot, JSON.stringify(f && f.error));
+  out.flags.push({ rot: rot, at: [x1, y0], wire: [x0, y0, x1, y0] });
+}
+await delay(1500, 'settled');
+
+var tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (tab) {
+  await eda.dmt_EditorControl.waitForDocumentReady(tab);
+  await eda.sch_Document.waitForAllDocsConsistent();
+}
+
+// 网表：确认四根线都进了 GND（同一网络多个符号应合并）
+try {
+  var nf = await eda.sch_ManufactureData.getNetlistFile('netlist', 'Protel2');
+  out.netlist = nf ? String((await nf.text()) || '') : null;
+} catch (e) { out.netlist = null; }
+
+// 整张标定图：宽度给足，符号本体方向要肉眼可辨
+var zr = { minX: DESIGN.baseX - 60, minY: DESIGN.baseY - 360, maxX: DESIGN.baseX + 220, maxY: DESIGN.baseY + 90 };
+var rr = await eda.sch_Document.renderRegion({
+  projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+  region: zr, width: 1000, format: 'png'
+});
+if (rr && rr.ok && rr.value && typeof rr.value.arrayBuffer === 'function') {
+  var ab = await rr.value.arrayBuffer();
+  var bytes = new Uint8Array(ab), bin = '';
+  for (var bi = 0; bi < bytes.length; bi += 8192) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(bi, bi + 8192));
+  }
+  out.rotB64 = btoa(bin);
+  out.rotRegion = zr;
+  out.rotBytes = bytes.length;
+} else {
+  out.rotErr = JSON.stringify(rr && rr.error);
+}
+
+// 每个角度单独放大一张：整张标定图里符号只有 90px，箭头方向和"三条线的长短顺序"容易看错
+out.zooms = [];
+for (var zz = 0; zz < out.flags.length; zz++) {
+  var fa = out.flags[zz];
+  var zreg = { minX: fa.at[0] - 55, minY: fa.at[1] - 55, maxX: fa.at[0] + 55, maxY: fa.at[1] + 55 };
+  var zres = await eda.sch_Document.renderRegion({
+    projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
+    region: zreg, width: 600, format: 'png'
+  });
+  if (zres && zres.ok && zres.value && typeof zres.value.arrayBuffer === 'function') {
+    var zab = await zres.value.arrayBuffer();
+    var zby = new Uint8Array(zab), zbin = '';
+    for (var zi = 0; zi < zby.length; zi += 8192) {
+      zbin += String.fromCharCode.apply(null, zby.subarray(zi, zi + 8192));
+    }
+    out.zooms.push({ rot: fa.rot, at: fa.at, b64: btoa(zbin) });
+  }
+}
+
+var sv = await eda.sch_Document.save();
+out.save = { raw: sv };
+return JSON.stringify(out);

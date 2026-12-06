@@ -1,11 +1,11 @@
 ---
 name: lceda-wish
-description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，做增量改版与 DRC 闭环收敛。当用户要求画电路板、生成原理图、导出网表、在已有设计上追加功能，或检查并修掉 DRC 报错时使用。
+description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，并在**已有工程上原地改图**（不新建、不重画），以及做增量改版与 DRC 闭环收敛。当用户要求画电路板、生成原理图、导出网表、改图上某一处，或检查并修掉 DRC 报错时使用。
 ---
 
 # lceda-wish 使用说明
 
-用一句需求描述生成嘉立创EDA专业版工程。当前覆盖：**原理图生成（器件 + 导线 + 网表）、PCB 导入与制造文件导出、增量改版、DRC 闭环收敛**。
+用一句需求描述生成嘉立创EDA专业版工程；工程建好之后，**所有修改都在同一张图上原地改**。当前覆盖：**原理图生成（器件 + 导线 + 网表 + 网标/符号）、原地改图、PCB 导入与制造文件导出、增量改版、DRC 闭环收敛**。
 
 ## 前置条件
 
@@ -156,6 +156,41 @@ python scripts/converge.py --design design.json --report out/report.json
 
 策略库在 `references/error-playbook.md`。**表里没有的规则一律停手报 no-strategy**，不要猜着修，也不要为了让判定通过去改需求单。
 
+## 在已有图上原地改（点哪改哪）
+
+用户说「47 脚这里的 GND 不对」「把 C4 挪开」这类**针对某一张已存在图纸的局部修改**时，走这条路。
+**不要重新生成一个工程**，也不要用「另存一版更新」来糊过去。
+
+先看现状（只读，同时给出每个器件的引脚坐标）：
+
+```bash
+python scripts/revise_inplace.py --name preston-xxx --list --render out/before.png
+```
+
+写一张修改单，然后原地改：
+
+```bash
+python scripts/revise_inplace.py --name preston-xxx --patch fix.json --render out/after.png
+```
+
+局部看不清楚就放大（坐标是原理图坐标）：
+
+```bash
+python scripts/revise_inplace.py --name preston-xxx --list --zoom 690,430,810,510 --zoom-out out/zoom.png
+```
+
+修改单只写**要改的那一处**，`ops` 支持 `move / shift / rotate / mirror / remove_component / add_component /
+add_wire / remove_wire / move_label / move_flag / add_label / add_flag / remove_label / remove_flag`。
+完整字段、判定口径、顺序陷阱见 `references/inplace-revision.md`。
+
+四条判据（缺一即 FAIL）：每条 op 在**重开会话后**真的生效；关会话后 `.esch2` 的 md5 变了；
+**未被点名的图元零改动**；**网表不变**（除非修改单写 `allowNetChange: true`）。
+
+两条必须记住的坑：
+
+1. **`save()` 会撒谎**——无头下可能返回 true 而没写盘。只认文件 md5 + 重开回读，不要看返回值。
+2. **删线会带走挂在上面的网络标签**。改线长要写 `remove_wire → add_wire → add_label`。
+
 ## 工程命名
 
 生成的工程名统一为 `preston-<title>`。目录已存在时自动追加序号（`-2`、`-3`），**不会覆盖已有工程**。前缀可通过 `--prefix` 修改。
@@ -212,11 +247,12 @@ const jobId = (await eda.pcb_Document.startAutoRouting()).jobId;  // 轮询 getA
 
 ## 已知限制
 
-- **改版不会原地改写旧工程**：无头会话对已有工程的改动不落盘（`save()` 返回 true 但文件不变，跨会话重开新图元报 `PRIMITIVE_NOT_FOUND`）。改版产物是一个新工程，靠账本证明「锁定部分没动」。要真正的原地改写，得在 GUI 里人工打开并保存。
-- 只支持「器件 + 导线 + 网络名」，不支持电源符号、网络标签、层次图、总线。
-- 走线是简单两段折线（先水平后垂直），不避让器件；PCB 侧自动布局不稳定，已弃用，器件位置沿用导入时的排列。
+- **原地改只改"位置类"图元**：移动/旋转/增删器件、增删导线、增删网标与标签都可以；改器件型号、改封装、改符号内部图形不支持（那要在 GUI 里做）。
+- 只支持「器件 + 导线 + 网络名 + 网络标签 + 电源/地符号」，不支持层次图与总线。
+- 走线是"直连 + 单拐点 + 通道绕行"三档候选，不保证像布线器一样优雅；PCB 侧自动布局不稳定，已弃用。
 - 器件必须能在立创库按 C 编号查到，本地自定义器件不支持。
-- 板框是围绕器件的矩形，尺寸取自需求单的 `board.marginX/marginY`（毫米），不支持异形板框。
+- 板框是围绕焊盘的矩形，不支持异形板框。
+- **"好不好看"不在判定里**：判定只管是否落盘、是否动了别的图元、网表是否变化。版式是否清爽要人看渲染图。
 
 超出这些范围的请求，直接告诉用户「当前版本不支持」，不要尝试绕过或假装成功。
 
@@ -228,5 +264,7 @@ const jobId = (await eda.pcb_Document.startAutoRouting()).jobId;  // 轮询 getA
 | DRC 布尔返回 false 但 error 为 0 | 严格模式把 warning 也算不通过 | 用详细模式按 `type` 过滤，只看 error / fatalError |
 | 器件放上去但没连上 | 坐标未对齐引脚端点 | 用 `getGeometry` 重新取坐标 |
 | `PRIMITIVE_NOT_FOUND` | 图元 id 错了或器件已删除 | 回读器件列表确认 id |
-| 改完关会话，新图元全没了 | 无头会话不落盘（`save()` 返回 true 也无效） | 别做原地改版，改用 `revise.py` 的账本流程 |
-| `waitForPersistReady` 通过但文件没变 | 该等待接口在无头下不可信 | 不要用它判断落盘成功 |
+| 改完重开，改动没了 | `save()` 在无头下未真正落盘 | 认 md5 + 重开回读；仍失败就用 `revise_inplace.py` 的报告定位 |
+| 区域查询返回 0 条但图里明明有东西 | 异步刷新未完成（静默空） | 重试读取，别当"工程是空的" |
+| GND 符号朝错方向 | 旋转表写错（历史错三次） | 跑 `scripts/probe_rot.py` 出四张单角度图核对，`0=下 90=右 180=上 270=左` |
+| 标签被"挪到别处" | 只给 `net` 时按最近匹配 | 用 `from` 或 `primitiveId` 指定，别让它猜 |

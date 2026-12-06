@@ -334,14 +334,15 @@ for (var cw3 = 0; cw3 < (out.capWiring || []).length; cw3++) {
   }
 }
 var OUT_DIR = { L: [-1, 0], R: [1, 0], T: [0, -1], B: [0, 1] };
-// 旋转语义已用标定实验测出（见 _rot.png / docs/schematic-style.md）：
-//   GND 符号：0° 朝左、90° 朝上、180° 朝右、270° 朝下
-// 文档里写的"0° 朝下"与实际图形不符，必须以实测为准。
+// 旋转语义已用标定实验测死（probe_rot.py，四张单角度图见 docs/schematic-style.md）：
+//   0° = 本体朝下    90° = 朝右    180° = 朝上    270° = 朝左
+// 坐标是 +y 朝上。这张表我先前整张写反过（左右上下互换），导致 47 脚地符号朝上、
+// 横穿 48 脚的 +3V3 线。以后改这里必须重跑 probe_rot.py 看图，不许凭文档或直觉。
 function rotOfGround(dir) {
-  if (dir[0] < 0) return 0;      // 朝左
-  if (dir[1] > 0) return 90;     // 朝上
-  if (dir[0] > 0) return 180;    // 朝右
-  return 270;                    // 朝下
+  if (dir[1] < 0) return 0;      // 朝下
+  if (dir[0] > 0) return 90;     // 朝右
+  if (dir[1] > 0) return 180;    // 朝上
+  return 270;                    // 朝左
 }
 out.flags = [];
 out.stubWires = [];
@@ -379,6 +380,35 @@ for (var fr in flagsNeeded) {
     ref: fr, net: flagsNeeded[fr], side: fsd0, len: 30, owner: fr.split('.')[0]
   });
 }
+
+// 相邻脚规则：同一侧、间距不到 30 的两个脚，网络不同就谁都不许挂"宽约 80"的符号，
+// 一律改用竖排文字标签。根因：这颗 64 脚符号脚距只有 10，而地符号本体跨约 80，
+// 47 脚的地符号必然横穿 48 脚的 +3V3 线（放大图实测，换任何旋转都躲不开）。
+(function markCrowded() {
+  ['L', 'R', 'T', 'B'].forEach(function (sd3) {
+    var arr3 = jobsBySide[sd3];
+    if (!arr3 || !arr3.length) return;
+    var horiz3 = (sd3 === 'T' || sd3 === 'B');
+    arr3.sort(function (a, b) {
+      var pa3 = pinMap[a.ref], pb3 = pinMap[b.ref];
+      return horiz3 ? pa3.x - pb3.x : pa3.y - pb3.y;
+    });
+    for (var i3 = 0; i3 < arr3.length; i3++) {
+      var pm3 = pinMap[arr3[i3].ref];
+      if (!pm3) continue;
+      var mine3 = horiz3 ? pm3.x : pm3.y;
+      for (var j3 = 0; j3 < arr3.length; j3++) {
+        if (j3 === i3) continue;
+        var po3 = pinMap[arr3[j3].ref];
+        if (!po3) continue;
+        var theirs3 = horiz3 ? po3.x : po3.y;
+        if (Math.abs(mine3 - theirs3) < 30 && String(arr3[j3].net) !== String(arr3[i3].net)) {
+          arr3[i3].forceLabel = true;
+        }
+      }
+    }
+  });
+})();
 
 // 每个网络只留一个真符号（电源/地各一个），其余全部用同名网络标签。
 // 依据：EDA 是按网络名合并的，同名标签与符号等价；符号放多了只是把图面塞满。
@@ -466,7 +496,7 @@ for (var si = 0; si < 4; si++) {
     var rot2 = rotOfGround(dir2);
 
     var useLabel = (DESIGN.powerStyle === 'label') && !anchorRefOf[job.ref];
-    if (cls2 === 'supply') {
+    if (cls2 === 'supply' || job.forceLabel) {
       // 参考图画法：VDD 脚就是一根短线 + 竖排 "3V3" 文字，不用电源符号
       var lb2 = await eda.sch_SourcePrimitiveAttribute.addNetLabel({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,

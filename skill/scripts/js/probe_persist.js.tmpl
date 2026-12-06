@@ -1,0 +1,111 @@
+var DESIGN = __DESIGN_JSON__;
+
+var out = { steps: [], before: null, after: null, afterSave: null, save: null, error: null };
+
+function fail(step, detail) { throw new Error('[' + step + '] ' + detail); }
+function delay(ms, tag) {
+  return new Promise(function (r) { eda.sys_Timer.setTimeoutTimer(tag + '-' + Math.random(), ms, r); });
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(1500, 'init');
+
+var boards = [];
+for (var a = 0; a < 8; a++) {
+  var got = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(got) && got.length) { boards = got; break; }
+  await delay(800, 'board-wait');
+}
+var board = null;
+for (var b = 0; b < boards.length; b++) {
+  if (boards[b].schematic) { board = boards[b]; break; }
+}
+if (!board) {
+  return JSON.stringify({ error: '工程里没有原理图', boards: boards.length });
+}
+
+var pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+var page = null;
+for (var p = 0; p < pages.length; p++) {
+  if (pages[p].parentSchematicUuid === board.schematic.uuid) { page = pages[p]; break; }
+}
+if (!page) fail('page', '原理图没有图页');
+
+var ID = {
+  projectId: board.parentProjectUuid,
+  schematicName: board.schematic.name,
+  pageName: page.name
+};
+
+// 关键：读已有工程必须走 openDocument + 两道等待，否则返回空且不报错
+var tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (!tab) fail('openDoc', '打开原理图失败');
+await eda.dmt_EditorControl.waitForDocumentReady(tab);
+await eda.sch_Document.waitForAllDocsConsistent();
+
+var BIG = { minX: -100000, minY: -100000, maxX: 100000, maxY: 100000 };
+
+async function readAll() {
+  var r = await eda.sch_Document.getElementsInRegion({
+    projectId: ID.projectId,
+    schematicName: ID.schematicName,
+    pageName: ID.pageName,
+    region: BIG
+  });
+  if (!r || !r.ok) fail('elements', JSON.stringify(r && r.error));
+  var comps = [], wires = [], flags = [], labels = [];
+  var list = r.value || [];
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (e.type === 'Component') {
+      comps.push({ designator: e.designator, primitiveId: e.primitiveId, x: e.x, y: e.y, rotation: e.rotation, mirror: !!e.mirror });
+    } else if (e.type === 'Wire') {
+      wires.push({ net: e.net, line: e.line });
+    } else if (e.type === 'NetFlag') {
+      flags.push({ net: e.net, x: e.x, y: e.y, rotation: e.rotation });
+    } else if (e.type === 'NetLabel') {
+      labels.push({ net: e.net, text: e.text, x: e.x, y: e.y, rotation: e.rotation });
+    }
+  }
+  return { components: comps, wires: wires, flags: flags, labels: labels, total: list.length };
+}
+
+var before = await readAll();
+out.before = before;
+out.steps.push('before 器件 ' + before.components.length + ' / 导线 ' + before.wires.length);
+
+var target = null;
+for (var c = 0; c < before.components.length; c++) {
+  if (before.components[c].designator === DESIGN.target) { target = before.components[c]; break; }
+}
+if (!target) fail('target', '找不到位号 ' + DESIGN.target);
+
+var nx = target.x + DESIGN.dx, ny = target.y + DESIGN.dy;
+var upd = await eda.sch_SourcePrimitiveComponent.update({
+  projectId: ID.projectId,
+  schematicName: ID.schematicName,
+  pageName: ID.pageName,
+  primitiveId: target.primitiveId,
+  x: nx,
+  y: ny
+});
+if (!upd || !upd.ok) fail('update', JSON.stringify(upd && upd.error));
+out.afterSave = { want: [nx, ny] };
+
+await delay(800, 'after-update');
+
+// 保存：文档明说无头下可能返回 true 但没落盘，所以这里只记录返回值，真伪交给宿主文件核验
+var sv = await eda.sch_Document.save();
+out.save = { raw: sv, type: typeof sv, ok: !!(sv && (sv.ok === undefined ? sv : sv.ok)) };
+
+await delay(2000, 'after-save');
+
+var after = await readAll();
+out.after = after;
+for (var k = 0; k < after.components.length; k++) {
+  if (after.components[k].designator === DESIGN.target) {
+    out.afterFound = { x: after.components[k].x, y: after.components[k].y };
+  }
+}
+
+return JSON.stringify(out);
