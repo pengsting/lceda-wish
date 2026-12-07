@@ -115,6 +115,8 @@ out.steps.push('改前：器件 ' + out.before.components.length + ' / 导线 ' 
   ' / 符号 ' + out.before.flags.length + ' / 标签 ' + out.before.labels.length);
 
 
+var current = out.before;
+
 function pickOne(pool, op) {
   // 选择顺序：primitiveId > from 坐标 > x/y 精确命中 > 同网络里"离目标最近"那个。
   // 最后一条是为了让"挪到某处"这种写法能成立（此时 x/y 是目的地，不是原址），
@@ -158,8 +160,8 @@ async function readNetlist() {
 }
 
 function findComp(des) {
-  for (var i = 0; i < out.before.components.length; i++) {
-    if (out.before.components[i].designator === des) return out.before.components[i];
+  for (var i = 0; i < current.components.length; i++) {
+    if (current.components[i].designator === des) return current.components[i];
   }
   return null;
 }
@@ -234,8 +236,8 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
     } else if (op.op === 'remove_wire') {
       // 按网络 + 折线完全匹配（坐标允许 0.5 误差），避免误删别的线
       var hit = null;
-      for (var wi = 0; wi < out.before.wires.length; wi++) {
-        var ww = out.before.wires[wi];
+      for (var wi = 0; wi < current.wires.length; wi++) {
+        var ww = current.wires[wi];
         if (op.net && ww.net !== op.net) continue;
         if (op.primitiveId && ww.primitiveId === op.primitiveId) { hit = ww; break; }
         if (!op.line) continue;
@@ -272,7 +274,7 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
       rec.detail = { net: op.net, type: op.type, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 270 : op.rotation) };
 
     } else if (op.op === 'move_label') {
-      var tl = pickOne(out.before.labels, op);
+      var tl = pickOne(current.labels, op);
       if (!tl) throw new Error('找不到匹配的网络标签');
       var ul = await eda.sch_SourcePrimitiveAttribute.updateNetLabel({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
@@ -281,10 +283,10 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
         rotation: (op.rotation === undefined ? tl.rotation : op.rotation)
       });
       if (!ul || !ul.ok) throw new Error(JSON.stringify(ul && ul.error));
-      rec.detail = { net: tl.net, from: [tl.x, tl.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tl.rotation : op.rotation) };
+      rec.detail = { primitiveId: tl.primitiveId, net: tl.net, from: [tl.x, tl.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tl.rotation : op.rotation) };
 
     } else if (op.op === 'move_flag') {
-      var tf = pickOne(out.before.flags, op);
+      var tf = pickOne(current.flags, op);
       if (!tf) throw new Error('找不到匹配的网络符号');
       var uf = await eda.sch_SourcePrimitiveComponent.update({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
@@ -292,10 +294,10 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
         rotation: (op.rotation === undefined ? tf.rotation : op.rotation)
       });
       if (!uf || !uf.ok) throw new Error(JSON.stringify(uf && uf.error));
-      rec.detail = { net: tf.net, from: [tf.x, tf.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tf.rotation : op.rotation) };
+      rec.detail = { primitiveId: tf.primitiveId, net: tf.net, from: [tf.x, tf.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tf.rotation : op.rotation) };
 
     } else if (op.op === 'remove_label' || op.op === 'remove_flag') {
-      var pool = (op.op === 'remove_label') ? out.before.labels : out.before.flags;
+      var pool = (op.op === 'remove_label') ? current.labels : current.flags;
       var tgt = pickOne(pool, op);
       if (!tgt) throw new Error('找不到匹配的' + (op.op === 'remove_label' ? '标签' : '符号'));
       var dx1;
@@ -325,7 +327,7 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
   // 每条改完立刻重读，保证后面的 op 基于最新状态（例如先加器件再加线）
   out.ops.push(rec);
   await delay(400, 'op-' + oi);
-  out.before = await readAll();
+  current = await readAll();
 }
 
 // ---- 保存：只记录返回值，真伪由宿主比对文件哈希

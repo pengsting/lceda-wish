@@ -20,7 +20,8 @@
 
   var EPS = 0.011;
 
-  var SUPPLY = /^(?:\+?\d+V\d*|VCC(?:_\w+)?|VDD(?:_\w+)?|VBUS|VIN|VBT|AVDD|DVDD)$/i;
+  // +3V3 / +3.3V / 3.3V / VCC / VDD… 都算电源；小数点是必须支持的（画法里网名就叫 +3.3V）
+  var SUPPLY = /^(?:\+?\d+(?:\.\d+)?V\d*|VCC(?:_\w+)?|VDD(?:_\w+)?|VBUS|VIN|VBT|AVDD|DVDD)$/i;
   var GROUND = /^(?:GND\w*|AGND|DGND|PGND|VSS\w*|0V)$/i;
 
   function netClass(name) {

@@ -103,6 +103,7 @@ def main():
     ap.add_argument("--page", default="P1", help="期望的图页名，默认 P1")
     ap.add_argument("--expect", help="期望脚数，如 \"GND=9,+3.3V=8,BOOT0=2\"")
     ap.add_argument("--timeout", type=int, default=120, help="单次 invoke 超时秒数")
+    ap.add_argument("--schematic-drc", action="store_true", help="附加原理图 DRC 严格检查，警告也判失败")
     ap.add_argument("--json", action="store_true", help="只输出 JSON")
     args = ap.parse_args()
 
@@ -153,7 +154,8 @@ def main():
 
     # 4) 只读探针
     try:
-        data = lceda_cli.invoke(session["sessionId"], PROBE_JS, timeout=args.timeout)
+        options = {"schematicDrc": True, "page": args.page} if args.schematic_drc else None
+        data = lceda_cli.invoke(session["sessionId"], PROBE_JS, args=options, timeout=args.timeout)
     except Exception as exc:
         print(f"探针执行失败: {exc}")
         return 2
@@ -171,7 +173,17 @@ def main():
     check("图页已渲染为分页",
           any(str(t).startswith(args.page) for t in report["tabs"]),
           f"tabs={report['tabs']}")
-    check("网表非空", report["netlen"] > 0, f"{report['netlen']} 字符")
+    check("网表可解析", report["netlen"] > 0 and bool(report["nets"]) and not data.get("parseErr"),
+          data.get("parseErr") or f"{report['netlen']} 字符 / {len(report['nets'])} 个网络")
+
+    if args.schematic_drc:
+        violations = data.get("schematicDrc")
+        report["schematicDrc"] = violations
+        report["schematicDrcError"] = data.get("schematicDrcError")
+        check("原理图 DRC 详细结果可用", isinstance(violations, list),
+              report["schematicDrcError"] or "需打开指定图页")
+        if isinstance(violations, list):
+            check("原理图 DRC 严格检查零违规", not violations, f"{len(violations)} 条")
 
     # 5) 期望脚数
     for net, want in parse_expect(args.expect).items():

@@ -45,7 +45,6 @@ import os
 import shutil
 import sys
 import tempfile
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -194,7 +193,7 @@ def verify_touched(ops, after):
     return problems, notes
 
 
-def verify_untouched(ops, before, after):
+def verify_untouched(ops, before, after, results=()):
     """没有被点名的图元必须一动不动，这是"只改我说的那处"的硬判据。"""
     problems = []
 
@@ -221,21 +220,28 @@ def verify_untouched(ops, before, after):
         if bw != aw:
             problems.append(f"未点名导线却发生变化：改前 {len(bw)} 条 / 改后 {len(aw)} 条")
 
+    def unchanged_points(kind, operation):
+        moved = {
+            r["detail"]["primitiveId"] for r in results
+            if r.get("ok") and r.get("op") == operation
+            and (r.get("detail") or {}).get("primitiveId")
+        }
+        def points(snapshot):
+            return sorted((el_key(e), e.get("primitiveId"), e.get("rotation", 0))
+                          for e in snapshot.get(kind) or [] if e.get("primitiveId") not in moved)
+        return points(before) == points(after)
+
     if not any(o.get("op") in OPS_TOUCHING_FLAGS for o in ops):
-        bf = sorted(el_key(f) for f in (before.get("flags") or []))
-        af = sorted(el_key(f) for f in (after.get("flags") or []))
-        if bf != af:
-            problems.append(f"未点名网络符号却发生变化：改前 {len(bf)} 个 / 改后 {len(af)} 个")
+        if not unchanged_points("flags", "move_flag"):
+            problems.append(f"未点名网络符号却发生变化：改前 {len(before.get('flags') or [])} 个 / 改后 {len(after.get('flags') or [])} 个")
 
     # 导线自带一份 net 标签（EDA 会为导线组生成 NET 属性），换线必然引起标签增减。
     # 所以只要本次动了导线，就不拿标签集合当"未授权改动"的证据，
     # 网络本身是否安全交给第 4 条（网表比对）。
     touched_wires = any(o.get("op") in OPS_TOUCHING_WIRES for o in ops)
     if not touched_wires and not any(o.get("op") in OPS_TOUCHING_LABELS for o in ops):
-        bl = sorted(el_key(l) for l in (before.get("labels") or []))
-        al = sorted(el_key(l) for l in (after.get("labels") or []))
-        if bl != al:
-            problems.append(f"未点名网络标签却发生变化：改前 {len(bl)} 个 / 改后 {len(al)} 个")
+        if not unchanged_points("labels", "move_label"):
+            problems.append(f"未点名网络标签却发生变化：改前 {len(before.get('labels') or [])} 个 / 改后 {len(after.get('labels') or [])} 个")
 
     return problems
 
@@ -339,13 +345,35 @@ def main():
     print(f"工程    : {os.path.basename(os.path.dirname(proj))}")
     print(f"源文件  : {ef}")
 
+    if ops:
+        try:
+            sessions = lceda_cli.list_sessions()
+        except Exception as exc:
+            print(f"无法确认目标工程是否已关闭: {exc}")
+            return 2
+        target = os.path.normcase(os.path.realpath(proj))
+        matching = lceda_cli.matching_user_sessions(proj, sessions)
+        if matching or any(
+            item.get("status") == "alive" and item.get("path")
+            and os.path.normcase(os.path.realpath(item["path"])) == target
+            for item in sessions
+        ):
+            print("目标工程已有活动会话。请先保存并关闭该工程，再执行修改。")
+            return 2
+
+    bpath = None
     if not args.no_backup and ops:
         bdir = os.path.join(os.path.dirname(proj), ".wish-backup")
         os.makedirs(bdir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        bpath = os.path.join(bdir, f"{os.path.basename(ef)}.{stamp}.bak")
+        fd, bpath = tempfile.mkstemp(prefix=f"{os.path.basename(ef)}.", suffix=".bak", dir=bdir)
+        os.close(fd)
         shutil.copy2(ef, bpath)
         print(f"已备份  : {bpath}")
+
+    def restore_backup():
+        if bpath and digest(ef) != before_hash:
+            shutil.copy2(bpath, ef)
+            print(f"已从备份还原图纸: {bpath}")
 
     before_hash = digest(ef)
 
@@ -363,18 +391,27 @@ def main():
         payload["render"] = True   # 只读模式也要出图，否则没法判断"现在长什么样"
         payload["pins"] = True     # 列出每个器件的引脚坐标，改线时不用靠猜
     session = None
+    execution_error = None
     try:
         session = lceda_cli.open_session(path=proj, headless=True)
         result = invoke(session, payload, timeout=args.timeout)
     except Exception as exc:
-        print(f"\n会话执行失败: {exc}")
-        return 3
+        execution_error = exc
     finally:
         if session:
-            lceda_cli.close_session(session)
+            try:
+                lceda_cli.close_session(session, required=True)
+            except Exception as exc:
+                print(f"无法确认会话已关闭，暂不还原: {exc}；备份: {bpath}")
+                return 3
 
+    if execution_error:
+        print(f"会话执行失败: {execution_error}")
+        restore_backup()
+        return 3
     if not isinstance(result, dict) or result.get("error"):
-        print("\n执行返回异常:", json.dumps(result, ensure_ascii=False)[:800])
+        print("执行返回异常:", json.dumps(result, ensure_ascii=False)[:800])
+        restore_backup()
         return 3
 
     before = result.get("before") or {}
@@ -443,11 +480,17 @@ def main():
         print(f"重开核验失败: {exc}")
     finally:
         if session2:
-            lceda_cli.close_session(session2)
+            try:
+                lceda_cli.close_session(session2, required=True)
+            except Exception as exc:
+                print(f"无法确认核验会话已关闭，暂不还原: {exc}；备份: {bpath}")
+                return 3
 
     persisted = (reopened or {}).get("before") or {}
 
     problems, notes = [], []
+    if not persisted:
+        problems.append("未能读取重开后的图页")
 
     for rec in result.get("ops") or []:
         if not rec.get("ok"):
@@ -480,7 +523,7 @@ def main():
                                 + "；".join(only[:3]))
         else:
             print("\n=== 网表 ===\n  未变化：" + str(len(na)) + " 个网络（" + ", ".join(sorted(na)[:6]) + "）")
-    problems.extend(verify_untouched(ops, before, persisted))
+    problems.extend(verify_untouched(ops, before, persisted, result.get("ops") or []))
 
     print("\n=== 修改明细 ===")
     for rec in result.get("ops") or []:
@@ -534,6 +577,7 @@ def main():
 
     print("\n=== 判定 ===")
     if problems:
+        restore_backup()
         print("FAIL")
         for p in problems[:12]:
             print("  -", p)

@@ -19,11 +19,13 @@ import argparse
 import base64
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 
 import lceda_cli
@@ -35,6 +37,21 @@ CREATE_TEMPLATE = os.path.join(HERE, "js", "create_project.js.tmpl")
 ROUTER_JS = os.path.join(HERE, "js", "orthorouter.js")
 
 DEFAULT_PREFIX = "preston"
+
+
+def count_gui_instances():
+    """统计正在跑的 lceda-pro 进程数（GUI 开着同一工程时无头会话读不到网表）。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq lceda-pro.exe"],
+            capture_output=True, timeout=20,
+        )
+        # 中文 Windows 的 tasklist 是 GBK 输出，用 utf-8 解码会抛异常、计数永远是 0
+        text = (out.stdout or b"").decode("gbk", "replace")
+        return sum(1 for ln in text.splitlines()
+                   if "lceda-pro.exe" in ln.lower())
+    except Exception:
+        return 0
 
 
 def project_root():
@@ -82,6 +99,7 @@ def subset_design(design, redraw):
     sub = dict(design)
     sub["components"] = comps
     sub["wires"] = wires
+    sub["skipPcb"] = True
     return sub
 
 
@@ -207,6 +225,12 @@ def split_drc(items, allow):
     return errors, undeclared, accepted
 
 
+def result_nets(result):
+    if "netPins" in result:
+        return {name: [tuple(pin) for pin in pins] for name, pins in result["netPins"].items()}
+    return parse_netlist(result.get("netlist") or "")
+
+
 def verify(design, result):
     """返回 (problems, warnings)。problems 决定 PASS/FAIL；warnings 只如实提示。"""
     problems = []
@@ -249,24 +273,42 @@ def verify(design, result):
             problems.append("原理图器件未导入 PCB")
         if not pcb.get("zoomOk"):
             problems.append("板框未被识别（zoomToBoardOutline 失败），布线无从谈起")
-        if pdrc.get("count", -1) != 0:
-            problems.append(f"PCB DRC 未清零：{pdrc.get('count')} 条 "
-                            f"{json.dumps(pdrc.get('byType') or {}, ensure_ascii=False)}")
-        routing = pcb.get("routing") or {}
-        if routing.get("successNetsCount", 0) < routing.get("totalNetsCount", 0):
-            failed = routing.get("failedNets") or []
-            problems.append(
-                f"自动布线未完成：成功 {routing.get('successNetsCount', 0)} 条 / "
-                f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
-            )
+        if design.get("pcbPlacement"):
+            placement = pcb.get("placement") or {}
+            if placement.get("count") != len(design["components"]):
+                problems.append("PCB 封装读回数量不符")
+            if placement.get("outside"):
+                problems.append(f"PCB 封装越界: {placement['outside']}")
+            if placement.get("overlaps"):
+                problems.append(f"PCB 封装重叠: {placement['overlaps']}")
+            warnings.append("PCB 仅验收布局草稿，尚需布线、铜皮与最终 DRC。")
+        else:
+            if pdrc.get("count", -1) != 0:
+                problems.append(f"PCB DRC 未清零：{pdrc.get('count')} 条 "
+                                f"{json.dumps(pdrc.get('byType') or {}, ensure_ascii=False)}")
+            routing = pcb.get("routing") or {}
+            if routing.get("successNetsCount", 0) < routing.get("totalNetsCount", 0):
+                failed = routing.get("failedNets") or []
+                problems.append(
+                    f"自动布线未完成：成功 {routing.get('successNetsCount', 0)} 条 / "
+                    f"共 {routing.get('totalNetsCount', 0)} 条，失败网络 {', '.join(failed) or '未知'}"
+                )
 
     # 网表核对：同一网络可能由多段导线拼成，要按网络聚合期望引脚
-    nets = parse_netlist(result.get("netlist") or "")
+    nets = result_nets(result)
     expected_nets = {}
     for w in design.get("wires", []):
         expected_nets.setdefault(w["net"], set()).update(
             tuple(p.split(".", 1)) for p in w["pins"]
         )
+    if design.get("wiringStyle") == "pin-labels":
+        wanted_parts = {part["designator"]: part["lcsc"] for part in design["components"]}
+        actual_parts = {part.get("designator"): part.get("lcsc") for part in result.get("components", [])}
+        if wanted_parts != actual_parts:
+            problems.append("器件位号与 LCSC 编号读回不匹配")
+        extra_nets = sorted(set(nets) - set(expected_nets))
+        if extra_nets:
+            problems.append("网表包含未声明网络：" + ", ".join(extra_nets))
     flags_mode = design.get("powerFlags") is True
     # 局部重画只核对"这一块还在不在同一个网里"：同一网络上别的器件的脚本来就该在，
     # 那不算多出来（拿整页网表做全集比对，会把每次局部改都判成失败）。
@@ -323,7 +365,10 @@ def verify(design, result):
     artifacts = result.get("artifacts") or {}
     # 只看原理图时（skipPcb）不做工艺文件判定
     if design.get("skipPcb") is not True:
-        for key, label in (("bom", "BOM"), ("pickplace", "坐标文件"), ("gerber", "Gerber")):
+        required_artifacts = [("bom", "BOM"), ("pickplace", "坐标文件")]
+        if not design.get("pcbPlacement"):
+            required_artifacts.append(("gerber", "Gerber"))
+        for key, label in required_artifacts:
             item = artifacts.get(key)
             if not item or not item.get("b64"):
                 problems.append(f"{label} 未生成（{artifacts.get(key + 'Err', '无返回')}）")
@@ -379,7 +424,7 @@ def build_ledger(design, result):
             "x": c.get("x"),
             "y": c.get("y"),
         })
-    nets = parse_netlist(result.get("netlist") or "")
+    nets = result_nets(result)
     return {
         "schema": 1,
         "title": design.get("title"),
@@ -444,7 +489,7 @@ def verify_lock_after(lock, result):
                 f"({c.get('x')},{c.get('y')})"
             )
 
-    nets = parse_netlist(result.get("netlist") or "")
+    nets = result_nets(result)
     free_nets = set((lock.get("_unlockNets") or []))
     for name, pins in (lock.get("nets") or {}).items():
         if name in free_nets:
@@ -511,6 +556,8 @@ def main():
                     help="配合 --into：只重画这些位号，逗号分隔（其余图元零改动）")
     ap.add_argument("--new", action="store_true",
                     help="同名工程已存在时也强制新建一版（默认拒绝，避免 auto-2/3/4 一路涨）")
+    ap.add_argument("--allow-gui", dest="allow_gui", action="store_true",
+                    help="有 lceda-pro 进程在跑时也试跑（通常读不到网表，会失败回滚）")
     ap.add_argument("--full", action="store_true",
                     help="--into 时允许整页重画（默认禁止：用户指哪只能改哪，整页重来要显式声明）")
     args = ap.parse_args()
@@ -520,11 +567,6 @@ def main():
         design = load_design(args.design)
     except Exception as exc:
         print(f"\n需求单有误: {exc}")
-        return 2
-
-    ok, _ = preflight.check()
-    if not ok:
-        print("\n环境不满足，已终止。")
         return 2
 
     lock = None
@@ -553,10 +595,19 @@ def main():
     elif reuse.lower() == "auto":
         # auto：同名工程在就改它，没有才新建。用例脚本和日常改图都用这个，永远不会多出一版。
         stem = f"{args.prefix}-{design.get('title')}" if args.prefix else design.get("title")
-        reuse = stem if os.path.exists(os.path.join(project_root(), stem, stem + ".eprj3")) else ""
+        if not os.path.exists(os.path.join(project_root(), stem, stem + ".eprj3")):
+            print(f"找不到已有工程: {stem}")
+            return 2
+        reuse = stem
 
     if reuse:
+        if design.get("pcbPlacement") and not redraw:
+            print("已有工程的 PCB 布局需用单独的修改流程，避免重复生成板框。")
+            return 2
         design["title"] = reuse
+        if redraw and design.get("wiringStyle") == "pin-labels":
+            print("pin-labels 设计的局部属性修改请使用 revise_inplace.py。")
+            return 2
         if redraw:
             design = subset_design(design, redraw)
             design["reuse"] = {"mode": "partial", "redraw": redraw}
@@ -581,7 +632,7 @@ def main():
             print(f"\n工程「{stem}」已经存在。要改它，请用 --into（不会新建）：")
             print(f"  整页重画、工程不变: python gen.py --design {args.design} --into {stem}")
             print(f"  只重画一小块      : python gen.py --design {args.design} --into {stem} --redraw C3")
-            print(f"  自动化用法        : --into auto（有就改，没有才建）")
+            print(f"  自动化用法        : --into auto（仅复用同名工程）")
             print(f"  确实要另开一版    : 加 --new")
             return 2
         design["title"] = unique_title(design, args.prefix)
@@ -598,6 +649,32 @@ def main():
             return 2
         print(f"在已有工程里改: {design['title']}")
         print(f"  模式: {'局部重画 ' + ','.join(redraw) if redraw else '整页重画（工程不变）'}")
+
+    ok, _ = preflight.check(require_endpoint=False)
+    if not ok:
+        print("\n环境不满足，已终止。")
+        return 2
+    gui = count_gui_instances()
+    if gui:
+        try:
+            sessions = lceda_cli.list_sessions()
+        except (lceda_cli.CliError, subprocess.TimeoutExpired) as exc:
+            print(f"无法查询 EDA 会话: {exc}")
+            sessions = None
+        matching = lceda_cli.matching_user_sessions(proj_path, sessions or [])
+        if matching:
+            print("已找到目标工程的 GUI 会话。当前无法在保持 GUI 开启时可靠回滚，"
+                  "请先保存并关闭该工程，再重试。")
+            return 2
+        unknown_user_project = any(
+            item.get("origin") == "user" and item.get("status") == "alive" and not item.get("path")
+            for item in sessions or []
+        )
+        if not args.allow_gui or sessions is None or unknown_user_project:
+            print(f"检测到 {gui} 个 lceda-pro 进程，未确认目标工程可独占。")
+            print("请保存并关闭 EDA 后重试。若已确认目标工程未开启，"
+                  "可加 --allow-gui 用独立无头会话试跑。")
+            return 2
 
     session = None
     session2 = None
@@ -616,23 +693,67 @@ def main():
             print(f"\n工程文件未落盘: {proj_path}")
             return 3
 
+    # 失败也不能把图写成半成品：生成前备份，生成失败就原样还原。
+    # （实测：无头会话在 close 时会冲刷未保存内容，所以"报错但仍写盘"是真实发生过的）
+    sch_file = os.path.join(proj_dir, "sch", "Schematic1", "P1.esch2")
+    guard_dir = os.path.abspath(os.path.join(HERE, "..", "..", ".tmp"))
+    backup = None
+    if reuse and os.path.exists(sch_file):
+        os.makedirs(guard_dir, exist_ok=True)
+        backup = os.path.join(guard_dir, "guard_before_build.esch2")
+        shutil.copy2(sch_file, backup)
+        print(f"已备份图纸: {backup}")
+
+    fail_msg = None
+    result = None
     try:
         session2 = lceda_cli.open_session(path=proj_path, headless=True)
         result = run_stage(BUILD_TEMPLATE, design, session2, timeout=1500)
     except Exception as exc:
-        print(f"\n生成失败: {exc}")
-        return 3
+        fail_msg = str(exc)
     finally:
         if session2 and not args.keep_session:
-            lceda_cli.close_session(session2)
+            try:
+                lceda_cli.close_session(session2, required=True)
+            except Exception as exc:
+                print(f"无法确认会话已关闭: {exc}")
+                if backup:
+                    print(f"请关闭该会话后使用备份还原: {backup}")
+                return 3
+
+    # 必须在会话关闭之后再还原：会话 close 会把内存里的半成品冲刷到磁盘，
+    # 先还原再关闭 = 白还原（实测 741996 B 被 757397 B 覆盖）。
+    if fail_msg is not None:
+        print(f"\n生成失败: {fail_msg}")
+        if backup and os.path.exists(backup) and not args.keep_session:
+            shutil.copy2(backup, sch_file)
+            print(f"已自动还原图纸（改前版本 {os.path.getsize(backup)} B）")
+        return 3
 
     out_dir = args.out_dir or (os.path.dirname(os.path.abspath(args.report)) if args.report else proj_dir)
     artifact_dir = os.path.join(out_dir, "artifacts")
     written = write_artifacts(result, artifact_dir)
 
     problems, warnings = verify(design, result)
+    if result.get("saveErr"):
+        problems.append(f"图纸保存失败: {result['saveErr']}")
     if lock is not None:
         problems.extend(verify_lock_after(lock, result))
+
+    if os.path.isfile(sch_file):
+        try:
+            validation = lceda_cli.validate_source(sch_file)
+            result["formatValidation"] = validation
+            if not validation.get("ok"):
+                problems.append(f"图纸格式校验失败: {validation.get('problems') or validation.get('error')}")
+        except (lceda_cli.CliError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"图纸格式校验无法完成: {exc}")
+    elif reuse:
+        problems.append(f"找不到已保存图纸: {sch_file}")
+
+    if problems and backup and not args.keep_session:
+        shutil.copy2(backup, sch_file)
+        print(f"已还原未通过判定的图纸: {backup}")
 
     print("\n=== 生成结果 ===")
     print(f"工程名  : {design['title']}")
@@ -646,7 +767,7 @@ def main():
     for c in comps:
         print(f"  {c.get('designator'):<4} {c.get('lcsc'):<8} {c.get('name')}")
 
-    nets = parse_netlist(result.get("netlist") or "")
+    nets = result_nets(result)
     print(f"网络    : {len(nets)}")
     for name, pins in nets.items():
         joined = ", ".join(f"{d}-{p}" for d, p in pins)

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# 案例 I：在同一个工程里只重画一小块（不新建工程、不碰块外）
-#
-# 用法:
-#   bash run.sh                      # 默认拿最新的 preston-stm32f103rct6-minsys-auto* 工程，重画 C3
-#   bash run.sh <工程名> C3,R1        # 指定工程与位号
-#
-# 做三件事：① 局部重画 ② 逐图元比对块外是否零改动 ③ 出改前/改后同区域图
+# 不给工程名时，先生成本案例专用的 LED 基线。
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -13,16 +7,23 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="$HERE/out"
 mkdir -p "$OUT"
 
-PROJ="${1:-latest}"
-REDRAW="${2:-C3}"
+PROJ="${1:-}"
+if [ -z "$PROJ" ]; then
+  PROJ="preston-case-i-led-indicator"
+  python "$ROOT/skill/scripts/gen.py" --design "$ROOT/cases/a-coldstart/design.json" \
+    --prefix preston-case-i --report "$OUT/baseline.json" || exit $?
+fi
+
+REDRAW="${2:-R1}"
+if [ "$#" -ge 2 ]; then shift 2; else set --; fi
 
 echo "被测工程: $PROJ   重画: $REDRAW"
 echo
 
 python "$ROOT/skill/scripts/reflow.py" \
-  --design "$ROOT/cases/g-mcu-auto/design.json" \
+  --design "$ROOT/cases/a-coldstart/design.json" \
   --into "$PROJ" --redraw "$REDRAW" \
-  --out-dir "$OUT"
+  --out-dir "$OUT" "$@"
 
 CODE=$?
 

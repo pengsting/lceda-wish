@@ -1,11 +1,16 @@
 {
-  "note": "验收用例：把 R1 往上挪 40（更贴近 BOOT0 脚），并把它的两段导线跟着改短。只动 R1 与其两根线，其余器件、符号、标签零改动，网表不变。",
+  "note": "在 LED 基线中只移动 LED_A 网标。",
   "allowNetChange": false,
   "ops": [
-    { "op": "move", "designator": "R1", "x": 565, "y": 560 },
-    { "op": "remove_wire", "net": "BOOT0", "line": [565, 525, 565, 580] },
-    { "op": "add_wire", "net": "BOOT0", "line": [565, 525, 565, 540] },
-    { "op": "remove_wire", "net": "GND", "line": [565, 620, 565, 650] },
-    { "op": "add_wire", "net": "GND", "line": [565, 580, 565, 650] }
+    {
+      "op": "move_label",
+      "net": "LED_A",
+      "from": [
+        320,
+        250
+      ],
+      "x": 320,
+      "y": 265
+    }
   ]
 }

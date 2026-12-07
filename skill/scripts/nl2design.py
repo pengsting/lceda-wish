@@ -33,14 +33,25 @@ DEFAULT_BASE = "https://api.openai.com/v1"
 
 CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创EDA的生成需求单（design.json）。
 
-只输出一个 JSON 对象，不要任何解释文字、不要 markdown 代码块围栏。
+只输出一个 JSON 对象，不要在 JSON 外输出解释或 Markdown 围栏。
+
+先判断需求是否齐备。遇到会影响选型或连线的未知项，输出
+{"needsInput": ["问题一", "问题二"]}，一次列出所有仍需用户决定的问题。
+按设计适用范围确认用途、输入来源和电压范围、各输出电压与持续/峰值负载、
+主控与接口、端子/连接器参数，以及影响选型的板框或装配约束。
+复用用户已经给出的答案，不重复提问。小型单功能电路无需回答与其无关的整板问题。
+用户可以指定型号或委托选型。委托时依据实际约束与已核实的器件资料选择；
+如果缺少决定性规格、引脚证据或库料号，列出待确认项，不提交可生成的设计。
+改版输入若缺少基线或授权范围，先索取缺少的资料。
+
+需求齐备时输出符合下列约定的 design.json。
 
 字段（除标注可选外都是必填）：
 - title: string，英文短横线命名，如 5v-to-3v3-ldo（不要中文、不要空格）
 - description: string，一句话说明这块板子做什么
 - components: array，每个元素：
     designator: string 位号，如 U1 / R1 / C1 / D1，同类按 1,2,3 递增，不得重复
-    lcsc: string 立创编号，形如 C25804（必须是真实存在的编号，不确定就用下面参考值）
+    lcsc: string 立创编号，形如 C25804（必须是真实存在且符合本次需求的编号）
     x, y: number 器件锚点坐标，单位与参考样例一致（建议 200~600 区间，按 100 的倍数排开）
 - wires: array，每个元素是**一段两引脚连接**：
     pins: [string, string]，格式 位号.引脚号，如 ["U1.1","C1.1"]
@@ -61,12 +72,12 @@ CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创
    - 10uF 0603 C15850：1、2
 2. 每个网络至少要有一段导线，孤立器件要被指出或连上。
 3. 不要输出 EDA 里的网络标签/电源符号，本版本只支持「器件 + 导线 + 网络名」。
-4. 不要发明器件：只能用上面参考值或你确知存在的立创编号。
+4. 参考器件和样例仅供理解字段和引脚格式。不得因为缺少型号就代入样例器件。
 
 参考样例（完整、可直接照结构写）：
 {samples}
 
-现在把这条需求翻译成 design.json：
+请就以下输入返回待确认问题，或在需求完整时返回 design.json：
 {request}
 """
 
@@ -141,6 +152,12 @@ def call_model(prompt, model, base_url, api_key, timeout=120):
     return data["choices"][0]["message"]["content"]
 
 
+class NeedsInput(Exception):
+    def __init__(self, questions):
+        self.questions = questions
+        super().__init__("设计需求需要确认")
+
+
 def translate(request, model, base_url, api_key, repairs=1):
     prompt = build_prompt(request)
     raw = call_model(prompt, model, base_url, api_key)
@@ -154,6 +171,12 @@ def translate(request, model, base_url, api_key, repairs=1):
                 prompt + f"\n\n上一次的输出不是合法 JSON（{exc}）。只输出 JSON 对象。",
                 model, base_url, api_key)
             continue
+
+        questions = design.get("needsInput")
+        if isinstance(questions, list) and questions and all(
+            isinstance(question, str) and question.strip() for question in questions
+        ):
+            raise NeedsInput([question.strip() for question in questions])
 
         errors, warnings, _ = design_check.validate(design)
         if not errors:
@@ -266,6 +289,9 @@ def main():
 
     try:
         design, warnings = translate(args.prompt, args.model, args.base_url, args.api_key)
+    except NeedsInput as exc:
+        print(json.dumps({"needsInput": exc.questions}, ensure_ascii=False, indent=2))
+        return 3
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:400]
         print(f"接口返回 {exc.code}：{detail}", file=sys.stderr)

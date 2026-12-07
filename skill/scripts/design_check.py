@@ -82,6 +82,11 @@ def validate(design):
         errors.append("wires 必须是数组")
         wires = []
 
+    pin_labels = design.get("wiringStyle") == "pin-labels"
+    pin_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_]+(?: [A-Za-z0-9_]+)*$") if pin_labels else PIN_REF
+    if design.get("wiringStyle") not in (None, "pin-labels"):
+        errors.append("wiringStyle 必须是 pin-labels，或省略以使用常规导线")
+
     net_pins, pins_used_by = {}, {}
     for i, w in enumerate(wires):
         where = f"wires[{i}]"
@@ -89,13 +94,13 @@ def validate(design):
             errors.append(f"{where} 必须是对象")
             continue
         pins = w.get("pins")
-        if not isinstance(pins, list) or len(pins) != 2:
-            errors.append(f"{where} 的 pins 必须是正好两个元素的数组")
+        if not isinstance(pins, list) or (not pins if pin_labels else len(pins) != 2):
+            errors.append(f"{where} 的 pins 必须是非空数组" if pin_labels else f"{where} 的 pins 必须是正好两个元素的数组")
             continue
 
         refs = []
         for p in pins:
-            if not isinstance(p, str) or not PIN_REF.match(p):
+            if not isinstance(p, str) or not pin_pattern.fullmatch(p):
                 errors.append(f"{where} 的引脚「{p}」格式不对：应为 位号.引脚号，如 U1.1")
                 continue
             ref, pin = p.split(".", 1)
@@ -137,6 +142,25 @@ def validate(design):
     unconnected = sorted(set(seen) - {r for pairs in net_pins.values() for r, _ in pairs})
     if unconnected:
         warnings.append(f"这些器件没有任何连接：{', '.join(unconnected)}（若有意悬空可忽略）")
+
+    placement = design.get("pcbPlacement")
+    if placement is not None:
+        if not isinstance(placement, dict):
+            errors.append("pcbPlacement 必须是对象")
+        else:
+            outline = placement.get("outlineMil")
+            outline_ok = (isinstance(outline, list) and len(outline) == 2
+                          and all(_num(v) and v > 0 for v in outline))
+            if not outline_ok:
+                errors.append("pcbPlacement.outlineMil 必须是两个正数 [宽, 高]")
+            sites = placement.get("components")
+            if not isinstance(sites, dict) or set(sites) != set(seen):
+                errors.append("pcbPlacement.components 必须覆盖需求单中的全部位号")
+            elif outline_ok:
+                for ref, site in sites.items():
+                    if (not isinstance(site, list) or len(site) != 3 or not all(_num(v) for v in site)
+                            or not (0 < site[0] < outline[0] and 0 < site[1] < outline[1])):
+                        errors.append(f"pcbPlacement.components.{ref} 必须是板内的 [x, y, rotation]")
 
     board = design.get("board", {})
     if not isinstance(board, dict):

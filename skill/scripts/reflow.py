@@ -184,6 +184,7 @@ def main():
     ap.add_argument("--out-dir", default=None, help="出图与报告目录")
     ap.add_argument("--report", default=None)
     ap.add_argument("--dry-run", action="store_true", help="只读一遍现状，不改图")
+    ap.add_argument("--allow-gui", action="store_true", help="目标工程未打开时，允许其他 EDA 会话存在")
     args = ap.parse_args()
 
     with open(args.design, encoding="utf-8") as f:
@@ -252,6 +253,8 @@ def main():
     before_dirs = len(gen.list_projects())
     cmd = [sys.executable, GEN, "--design", args.design, "--into", proj,
            "--redraw", ",".join(redraw), "--report", report]
+    if args.allow_gui:
+        cmd.append("--allow-gui")
     print("执行：" + " ".join(cmd[1:]))
     rc = subprocess.call(cmd)
     after_dirs = len(gen.list_projects())

@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# 案例 H：在已有工程上原地改图（不新建工程）
-#
-# 用法:
-#   bash run.sh <已有工程名>        # 例如 preston-stm32f103rct6-minsys-auto-34
-#   bash run.sh                     # 不给参数时，自动取最新的 preston-stm32f103rct6-minsys-auto-*
-#
-# 做三件事：① 只读快照（顺带出整图）② 按 fix.json 原地改 ③ 判定 + 出改后整图与局部放大
+# 不给工程名时，先生成本案例专用的 LED 基线。
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -16,11 +10,9 @@ mkdir -p "$OUT"
 
 PROJ="${1:-}"
 if [ -z "$PROJ" ]; then
-  PROJ="$(ls -1dt "$HOME/Documents/LCEDA-Pro/projects"/preston-stm32f103rct6-minsys-auto* 2>/dev/null | head -1 | xargs -r basename)"
-fi
-if [ -z "$PROJ" ]; then
-  echo "找不到可测工程：先生成一块板（python skill/scripts/gen.py --design <design.json>）"
-  exit 2
+  PROJ="preston-case-h-led-indicator"
+  python "$ROOT/skill/scripts/gen.py" --design "$ROOT/cases/a-coldstart/design.json" \
+    --prefix preston-case-h --report "$OUT/baseline.json" || exit $?
 fi
 
 echo "被测工程: $PROJ"
@@ -34,7 +26,7 @@ echo
 echo "=== 2/3 原地改（按 fix.json） ==="
 python "$SCRIPTS/revise_inplace.py" --name "$PROJ" --patch "$HERE/fix.json" \
   --render "$OUT/after.png" --report "$OUT/report.json" \
-  --zoom 690,430,810,510 --zoom-out "$OUT/zoom_right.png"
+  --zoom 270,180,350,320 --zoom-out "$OUT/zoom_right.png"
 CODE=$?
 
 echo

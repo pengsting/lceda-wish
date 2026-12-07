@@ -132,5 +132,12 @@
       "net": "GND"
     }
   ],
-  "skipPcb": true
+  "skipPcb": true,
+  "powerStyle": "label",
+  "capBank": {
+    "x": 880,
+    "y": 400,
+    "pitch": 30,
+    "bus": true
+  }
 }

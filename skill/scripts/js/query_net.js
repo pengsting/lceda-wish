@@ -60,4 +60,17 @@ try {
   });
 } catch (e) { out.parseErr = String(e && e.message); }
 
+// 可选的原理图 DRC 使用当前画布，关闭 DRC 面板输出。
+var options = typeof __CLI__ !== 'undefined' && __CLI__.args;
+if (options && options.schematicDrc && out.page && out.page.name === options.page) {
+  try {
+    await eda.sch_Document.waitForAllDocsConsistent();
+    var violations = await eda.sch_Drc.check(true, false, true);
+    if (!Array.isArray(violations)) throw Error('DRC 未返回详细检查列表');
+    out.schematicDrc = violations;
+  } catch (e) {
+    out.schematicDrcError = String(e && e.message);
+  }
+}
+
 return JSON.stringify(out);
