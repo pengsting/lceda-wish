@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
@@ -46,6 +46,8 @@ def check_docs():
         ("蓝字只能靠显示开关", "显示 → 网络名称"),
         ("改图四步", "改图的四步"),
         ("先备份", "先备份"),
+        ("只读网表查询", "query_net.py"),
+        ("user 会话 path 恒为 null", "path` 恒为 `null"),
     ]
     for name, needle in rules:
         check("文档/" + name, needle in skill, "SKILL.md 缺: " + needle)
@@ -60,7 +62,7 @@ def check_docs():
 
 # ------------------------------------------------------------------ B 代码契约
 def check_py():
-    for f in ("gen.py", "reflow.py", "revise_inplace.py"):
+    for f in ("gen.py", "reflow.py", "revise_inplace.py", "query_net.py", "lceda_cli.py"):
         p = os.path.join(HERE, f)
         r = subprocess.run([sys.executable, "-m", "py_compile", p],
                            capture_output=True, text=True)
@@ -82,6 +84,16 @@ def check_js():
     finally:
         os.unlink(path)
 
+    probe = io.open(os.path.join(HERE, "js", "query_net.js"), encoding="utf-8").read()
+    fd2, path2 = tempfile.mkstemp(suffix=".js")
+    os.close(fd2)
+    try:
+        io.open(path2, "w", encoding="utf-8").write("async function m(){\n" + probe + "\n}\n")
+        r2 = subprocess.run(["node", "--check", path2], capture_output=True, text=True)
+        check("语法/js/query_net.js", r2.returncode == 0, r2.stderr[-200:])
+    finally:
+        os.unlink(path2)
+
 
 def check_guard():
     """守卫：同名工程已存在时，不带 --redraw 的 --into 必须被拒绝。"""
@@ -93,7 +105,8 @@ def check_guard():
     design_path = os.path.join(ROOT, "cases", "g-mcu-auto", "design.json")
     r = subprocess.run([sys.executable, os.path.join(HERE, "gen.py"),
                         "--design", design_path, "--into", proj],
-                       capture_output=True, text=True, encoding="utf-8")
+                       capture_output=True, text=True, encoding="utf-8",
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     out = (r.stdout or "") + (r.stderr or "")
     ok = r.returncode != 0 and "拒绝整页重画" in out
     check("守卫/拒绝整页重画", ok, f"退出码={r.returncode}；输出片段={out.strip()[-120:]}")

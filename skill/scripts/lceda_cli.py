@@ -4,6 +4,7 @@
 """
 
 import json
+import locale
 import os
 import re
 import shutil
@@ -50,10 +51,14 @@ def run_text(args, timeout=60):
         [exe, *args],
         capture_output=True,
         timeout=timeout,
-        encoding="utf-8",
-        errors="replace",
     )
-    return proc.stdout or "", proc.stderr or "", proc.returncode
+    def decode(data):
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode(locale.getencoding(), errors="replace")
+
+    return decode(proc.stdout), decode(proc.stderr), proc.returncode
 
 
 def _parse_payload(stdout):
@@ -101,6 +106,43 @@ def doctor():
     return p.get("value", {})
 
 
+def list_sessions():
+    payload = run(["session", "list"], timeout=30)
+    sessions = payload.get("value")
+    if not payload.get("ok") or not isinstance(sessions, list):
+        raise CliError(f"session list 失败: {payload}")
+    return sessions
+
+
+def matching_user_sessions(path, sessions):
+    """找出打开了指定工程的 GUI 会话。
+
+    user 会话的 path 恒为 null（实测），所以不能只比路径：优先比 path，
+    其次比"标题前缀 == 工程目录名"。
+    """
+    target = os.path.normcase(os.path.realpath(path))
+    name = os.path.basename(target.rstrip("\\/"))
+    hits = []
+    for session in sessions:
+        if session.get("origin") != "user" or session.get("status") != "alive":
+            continue
+        if not session.get("sessionId"):
+            continue
+        raw = session.get("path")
+        if raw:
+            if os.path.normcase(os.path.realpath(raw)) == target:
+                hits.append(session)
+            continue
+        title = (session.get("title") or "").split(" | ", 1)[0].strip()
+        if title and os.path.normcase(title) == os.path.normcase(name):
+            hits.append(session)
+    return hits
+
+
+def validate_source(path):
+    payload = run(["format", "validate", "--file", path, "--max-problems", "5"], timeout=60)
+    return payload.get("value") or payload
+
 def open_session(path=None, headless=True, timeout=240):
     args = ["open"]
     if path:
@@ -136,8 +178,11 @@ def invoke(session, code_file, args=None, timeout=600):
     return value
 
 
-def close_session(session):
+def close_session(session, *, required=False):
     try:
-        run(["session", "close", "--session", session], timeout=60)
+        payload = run(["session", "close", "--session", session], timeout=60)
+        if not payload.get("ok"):
+            raise CliError(f"session close 失败: {payload}")
     except Exception:
-        pass
+        if required:
+            raise

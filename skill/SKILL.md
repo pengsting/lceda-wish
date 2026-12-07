@@ -1,11 +1,22 @@
 ---
 name: lceda-wish
-description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，并在**已有工程上原地改图**（不新建、不重画），以及做增量改版与 DRC 闭环收敛。当用户要求画电路板、生成原理图、导出网表、改图上某一处，或检查并修掉 DRC 报错时使用。
+description: 通过嘉立创EDA专业版命令行（lceda-pro）从需求单生成可编辑的 .eprj3 工程，并在**已有工程上原地改图**（不新建、不重画），以及做增量改版与 DRC 闭环收敛。当用户明确要求用嘉立创 EDA 执行生成、原地改图、网表导出或 DRC 修复时使用。API 查询参阅 references/lceda-api.md。
 ---
 
 # lceda-wish 使用说明
 
 用一句需求描述生成嘉立创EDA专业版工程；工程建好之后，**所有修改都在同一张图上原地改**。当前覆盖：**原理图生成（器件 + 导线 + 网表 + 网标/符号）、原地改图、PCB 导入与制造文件导出、增量改版、DRC 闭环收敛**。
+
+本说明使用简体中文，回复使用用户指定的语言。仅查询 API 时可查 `easyeda-api`；仅审查设计与制造流程时可参考 `jlcpcb-ai-engineer`，其繁体中文预设只适用于该 Skill 的默认沟通。需要通过本机 CLI 实际改图时使用本 Skill。
+
+本机源码目录为 `D:/lceda-wish`。运行仓库用例时从这个目录执行。
+
+## 工程状态与证据
+
+- 修改前记录基准工程、图页和修订依据，列出受影响的位号、网络与区域。按局部属性、连通性、子系统、全局四级选择最小改动范围。全局重画须得到用户明确同意。
+- 优先使用原地补丁。局部重绘后比较图元 ID、坐标、旋转、线路、标签和网表。保存前后证据，差异超出授权范围时停止交付并按回滚流程处理。
+- 事实标记为 verified（实际运行或测量）、derived（从给定约束或规范推得）、unverified（仍需验证）。记录工具结果和测试覆盖范围。
+- 按 CONCEPT → IR_READY → EDA_DRAFT → ENGINEERING_REVIEW → MANUFACTURING_CANDIDATE → RELEASED 推进。依次确认需求、通过需求单校验、验证 EDA 输出与网表、完成人工工程审查、完成制造检查并获得发布确认。ERC/DRC 结果只作为相应工具检查的证据。
 
 ## 前置条件
 
@@ -213,11 +224,11 @@ python scripts/reflow.py --design design.json --into preston-xxx --redraw C3,R1
 # 按矩形挑：框里的器件都重画
 python scripts/reflow.py --design design.json --into preston-xxx --region 560,380,760,560
 
-# 整页重画，但仍然是同一个工程（UUID / 文件名都不变）
-python scripts/gen.py --design design.json --into preston-xxx
+# 取得用户同意后在原工程整页重画
+python scripts/gen.py --design design.json --into preston-xxx --full
 ```
 
-`--into latest` 取最新的那个工程，`--into auto` 表示「同名工程在就改它、没有才新建」——
+`--into latest` 取最新的那个工程，`--into auto` 表示「仅复用同名工程，找不到即停止」——
 日常改图和用例脚本都该用 `auto`，这样永远不会多出 `-2 / -3 / …` 一版。
 
 **判据**（`reflow.py` 自己比对，任何一条不满足就是 FAIL）：
@@ -295,11 +306,34 @@ VSS 脚 ── 短线 ──► 末端「GND」网络标签
 
 ### 这两件事不要再试（已实测否掉）
 
-- **"输入标签/端口"放不了**：`eda` 里没有任何 Port 命名空间；`addNetFlag` 的 `type` 只认
-  `Ground` / `Power`，试过 `NetPort / Port / InputPort / NetLabel / Input / Output / Bidirectional`
-  全部返回 `PARAM_INVALID 不支持的网络符号类型`。**端口只能在界面里手放**。
+- **输入标签与端口**：`addNetFlag` 用于电源符号。`sch_PrimitiveComponent.createNetPort` 有 beta 接口，纳入自动化前须独立验证。详见 [API 参考](references/lceda-api.md)。
 - **`lib_Symbol.create` 不要用于生产**：文档标注 beta preview，`Do not use this API in a production
   environment`，且要连带建 `lib_Device`、关联封装，跨 4~5 个不稳定接口，风险远大于收益。
+
+## 只读查询：接管用户已开的 GUI 会话读网表
+
+用户已经在嘉立创里打开工程、图页显示着，只想核对网表（不改图）时，用这条命令。
+它**不新建会话、不写盘、不关闭用户窗口**：
+
+```bash
+python skill/scripts/query_net.py --project <工程名> --page P1 \
+  --expect "GND=9,+3.3V=8,BOOT0=2"
+```
+
+判定项（任一不过即 FAIL、退出码 2）：桥接已连通、会话为 GUI 且存活、当前图页存在且等于
+`--page`、图页已渲染为分页、网表非空、每个 `--expect` 的脚数吻合、图档 SHA-256 前后一致、
+会话保持开启。
+
+定位规则与两个硬事实：
+
+- **user 会话的 `path` 恒为 `null`**，不能用路径筛选，只能用 `--session` 或标题前缀（`--project`）；
+- 判定桥接只看 `doctor` 的 `value.connected`，进程数与窗口句柄都不可靠；
+- 代理侧用 `Start-Process` 启动的 GUI 会随命令结束被回收，**启动 EDA 必须由用户完成**；
+- 对用户开的窗口执行 `session close` / `session abort` 会直接销毁他的窗口，只读场景禁止调用。
+
+网表格式：`sch_Netlist.getNetlist('JLCEDA')` 返回 JSON（`version 2.0.0`），
+顶层只有 `version / projectId / components / designRule / ...`，**没有 `nets` 键**；
+网络须从 `components[<cid>].pinInfoMap` 反推（`{脚号: {name, number, net, ...}}`，`net` 空串=未接）。
 
 ## 工程命名
 
