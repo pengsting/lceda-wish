@@ -48,6 +48,10 @@ def check_docs():
         ("先备份", "先备份"),
         ("只读网表查询", "query_net.py"),
         ("user 会话 path 恒为 null", "path` 恒为 `null"),
+        ("启动与接管 EDA", "open_eda.py"),
+        ("已在运行不再 open", "已在运行时绝不再 `open`"),
+        ("不要用 Start-Process 启动", "不要用 `Start-Process"),
+        ("session close 不关窗口", "`session close` 只关会话、不关窗口"),
     ]
     for name, needle in rules:
         check("文档/" + name, needle in skill, "SKILL.md 缺: " + needle)
@@ -62,7 +66,8 @@ def check_docs():
 
 # ------------------------------------------------------------------ B 代码契约
 def check_py():
-    for f in ("gen.py", "reflow.py", "revise_inplace.py", "query_net.py", "lceda_cli.py"):
+    for f in ("gen.py", "reflow.py", "revise_inplace.py", "query_net.py",
+              "lceda_cli.py", "open_eda.py"):
         p = os.path.join(HERE, f)
         r = subprocess.run([sys.executable, "-m", "py_compile", p],
                            capture_output=True, text=True)

@@ -328,12 +328,54 @@ python skill/scripts/query_net.py --project <工程名> --page P1 \
 
 - **user 会话的 `path` 恒为 `null`**，不能用路径筛选，只能用 `--session` 或标题前缀（`--project`）；
 - 判定桥接只看 `doctor` 的 `value.connected`，进程数与窗口句柄都不可靠；
-- 代理侧用 `Start-Process` 启动的 GUI 会随命令结束被回收，**启动 EDA 必须由用户完成**；
 - 对用户开的窗口执行 `session close` / `session abort` 会直接销毁他的窗口，只读场景禁止调用。
+
+（早期曾写「启动 EDA 必须由用户完成」——**这条已作废**。根因是启动方式错了，不是代理不能启动，
+见下一节。）
 
 网表格式：`sch_Netlist.getNetlist('JLCEDA')` 返回 JSON（`version 2.0.0`），
 顶层只有 `version / projectId / components / designRule / ...`，**没有 `nets` 键**；
 网络须从 `components[<cid>].pinInfoMap` 反推（`{脚号: {name, number, net, ...}}`，`net` 空串=未接）。
+
+## 启动与接管 EDA（启动指令返回后仍可用）
+
+**代理可以自己启动嘉立创 EDA**——前提是用 CLI 的 `open`，不是 `Start-Process`。
+
+```bash
+python skill/scripts/open_eda.py --project <工程名>           # 没有就启动，已有就沿用
+python skill/scripts/open_eda.py --project <工程名> --check   # 只查验，不动任何东西
+```
+
+| 现状 | 动作 |
+|---|---|
+| `doctor.connected == false` | `open --path <eprj3>`（可见窗口）→ 返回 sessionId → 默认等 30 秒再查验 |
+| 已连通、且有该工程的 alive 会话 | **只调 `activate` 提窗，不再 open** |
+| 已连通、但没有该工程的会话 | `open --path`（工程本来没打开，新建会话是正常的） |
+
+判据三条（全过才 PASS、退出 0）：**有可见窗口**（`MainWindowHandle != 0`）、
+`doctor.value.connected == true`、`session list` 里该会话 `status == alive`。
+
+2026-12-07 实测（EDA 完全退出后冷启动）：
+
+| 场景 | 结果 |
+|---|---|
+| `open --path` 冷启动 | **10.1 秒**返回 sessionId，`headless:false`、`path` 有值、`origin:cli` |
+| 返回后 +30 秒 / +2 分 / +3 分 20 秒 | 同一 PID 与句柄，`connected:true`，会话一直 `alive` |
+| 已在跑时再 `open --path` | **新建第二个会话**（renderId 2）+ 第二个窗口，**不沿用** |
+| `activate` | 把已有窗口提到前台，不新建会话 |
+| `open` 是否写盘 | 否，图档 SHA-256 前后一致 |
+
+四条硬规则：
+
+1. **已在运行时绝不再 `open`**——会造出第二个会话指向同一工程，之后 `invoke` 分不清改的是哪一个；
+   要沿用只调 `activate`。
+2. **不要用 `Start-Process lceda-pro.exe` 启动**——那样拉起的窗口会随命令结束消失。
+   正确入口是 `lceda-pro open`（CLI 自己持有窗口）。早前“必须用户手动启动”的结论是错的，
+   根因在启动方式，不在权限。
+3. **`session close` 只关会话、不关窗口**（窗口留下来继续可用）；要连窗口一起收掉用
+   `session close --destroy`。清理重复会话必须用后者，否则屏幕上会多一个不受控窗口。
+4. **PowerShell 抓不到本程序 stdout**（CLI 帮助里明写）：必须用管道 `| Out-String`，
+   或像脚本一样走 subprocess 捕获；`$x = & lceda-pro ...` 会得到空值。
 
 ## 工程命名
 
