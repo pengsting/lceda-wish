@@ -414,6 +414,12 @@ for (var k = 0; k < DESIGN.components.length; k++) {
   if (!placed || !placed.ok) fail('place ' + c.designator, JSON.stringify(placed && placed.error));
 
   var pid = placed.value.primitiveId;
+  for (var [attributeKey, position] of Object.entries(c.attributePositions || {})) {
+    var positioned = await eda.sch_SourcePrimitiveComponent.updateAttribute(Object.assign({}, ID, {
+      primitiveId: pid, key: attributeKey, x: position[0], y: position[1]
+    }));
+    if (!positioned || !positioned.ok) fail('component attribute ' + c.designator, attributeKey);
+  }
   out.components.push({
     designator: c.designator, lcsc: c.lcsc, name: dev.name, primitiveId: pid
   });
@@ -437,14 +443,47 @@ out.pinMap = pinMap;
 for (var ek0 in existingPins) pinMap[ek0] = existingPins[ek0];
 
 var pinLabels = DESIGN.wiringStyle === 'pin-labels';
+var localRouteGroups = [];
 if (pinLabels) {
   out.flags = [];
   out.labels = [];
   out.stubWires = [];
   var directions = { left: [-1, 0], right: [1, 0], top: [0, 1], bottom: [0, -1] };
   var usedAnchors = new Map();
-  var sideCounts = new Map();
+  var partStubLengths = new Map(DESIGN.components.map(function (part) {
+    return [part.designator, part.pinStubLength || DESIGN.pinStubLength || 45];
+  }));
   for (var connection of DESIGN.wires) {
+    var routedPins = new Set();
+    if (connection.routes) {
+      var paths = connection.routes.map(function (path) {
+        var points = path.map(function (point) {
+          if (Array.isArray(point)) return point;
+          var endpoint = pinMap[point];
+          if (!endpoint) fail('routes ' + connection.net, '缺少引脚坐标: ' + point);
+          routedPins.add(point);
+          return [endpoint.x, endpoint.y];
+        });
+        for (var index = 1; index < points.length; index++) {
+          var sameX = points[index - 1][0] === points[index][0];
+          var sameY = points[index - 1][1] === points[index][1];
+          if (sameX === sameY) fail('routes ' + connection.net, '每段必须是非零正交线: ' + JSON.stringify(points));
+        }
+        return points.flat();
+      });
+      var labelAt = connection.routeLabel;
+      if (Array.isArray(labelAt)) {
+        var onSegment = paths.some(function (line) {
+          for (var i = 0; i + 3 < line.length; i += 2) {
+            if (labelAt[0] >= Math.min(line[i], line[i + 2]) && labelAt[0] <= Math.max(line[i], line[i + 2]) &&
+                labelAt[1] >= Math.min(line[i + 1], line[i + 3]) && labelAt[1] <= Math.max(line[i + 1], line[i + 3])) return true;
+          }
+          return false;
+        });
+        if (!onSegment) fail('route label ' + connection.net, '标签锚点不在直连导线上');
+      }
+      localRouteGroups.push({ net: connection.net, paths: paths, labelAt: labelAt });
+    }
     for (var ref of connection.pins) {
       var pin = pinMap[ref];
       if (!pin || !directions[pin.side]) fail('pin-labels', '缺少引脚坐标或方向: ' + ref);
@@ -454,10 +493,8 @@ if (pinLabels) {
         continue;
       }
       usedAnchors.set(anchor, connection.net);
-      var sideKey = ref.split('.')[0] + ':' + pin.side;
-      var index = sideCounts.get(sideKey) || 0;
-      sideCounts.set(sideKey, index + 1);
-      var len = index % 2 === 0 ? 20 : 45;
+      if (routedPins.has(ref)) continue;
+      var len = partStubLengths.get(ref.split('.')[0]);
       var dir = directions[pin.side];
       var line = [pin.x, pin.y, pin.x + dir[0] * len, pin.y + dir[1] * len];
       var wire = await eda.sch_SourcePrimitiveWire.add({
@@ -465,7 +502,7 @@ if (pinLabels) {
         line: line, net: connection.net
       });
       if (!wire || !wire.ok) fail('pin-labels ' + ref, JSON.stringify(wire && wire.error));
-      out.wires.push({ net: connection.net, primitiveId: wire.value.primitiveId, line: line });
+      out.wires.push({ net: connection.net, primitiveId: wire.value.primitiveId, line: line, pin: ref });
     }
   }
 } else {
@@ -1219,6 +1256,127 @@ if (!schTab) fail('openSch', '打开原理图失败');
 await eda.dmt_EditorControl.waitForDocumentReady(schTab);
 await eda.sch_Document.waitForAllDocsConsistent();
 
+async function applySchematicPaper() {
+  if (!DESIGN.schematicPaper) return;
+  var resized = await eda.dmt_Schematic.modifySchematicPageTitleBlock(
+    undefined, { Size: { showTitle: false, showValue: false, value: DESIGN.schematicPaper } }
+  );
+  if (!resized) fail('schematic paper', '无法设置图纸为 ' + DESIGN.schematicPaper);
+  await delay(850, 'sheet-size');
+  var paper = (await eda.dmt_Schematic.getSchematicPageInfo(page.uuid)).titleBlockData;
+  out.schematicPaper = { requested: DESIGN.schematicPaper, width: paper.Width.value, height: paper.Height.value };
+}
+
+// Source 写文字与画布样式修改分阶段，以免异步源数据同步覆盖未保存图元。
+if (DESIGN.schematicBlocks) {
+  out.schematicBlocks = [];
+  async function makeBlockText(x, y, text) {
+    var r = await eda.sch_SourcePrimitiveText.add(Object.assign({}, ID, { x: x, y: y, text: text }));
+    if (!r || !r.ok) fail('schematic block', '无法写入说明: ' + text);
+    return r.value.primitiveId;
+  }
+  for (var section of DESIGN.schematicBlocks) {
+    var [left, bottom, right, top] = section.bounds;
+    var members = new Set(section.components);
+    var inCircuitArea = function (x, y) {
+      return x > left + 8 && x < right - 8 && y > bottom + 8 && y < top - 66;
+    };
+    for (var [ref, point] of Object.entries(pinMap)) {
+      if (members.has(ref.split('.')[0]) && !inCircuitArea(point.x, point.y)) {
+        fail('schematic block ' + section.title, '引脚越过区框或标题区: ' + ref);
+      }
+    }
+    for (var drawnWire of out.wires) {
+      if (drawnWire.pin && members.has(drawnWire.pin.split('.')[0]) &&
+          !inCircuitArea(drawnWire.line[2], drawnWire.line[3])) {
+        fail('schematic block ' + section.title, '引线越过区框或标题区: ' + drawnWire.pin);
+      }
+    }
+    var titleId = await makeBlockText(left + 16, top - 35, section.title);
+    var noteId = await makeBlockText(left + 16, top - 56, section.note);
+    out.schematicBlocks.push({
+      title: section.title, note: section.note, bounds: section.bounds,
+      primitiveIds: [titleId, noteId]
+    });
+  }
+
+  var persisted = await eda.sch_SourceDocument.waitForPersistReady({ projectId: ID.projectId });
+  if (!persisted || !persisted.ok) fail('schematic blocks', '说明源数据未落盘');
+  await eda.sch_Document.waitForAllDocsConsistent();
+  await applySchematicPaper();
+  for (var block of out.schematicBlocks) {
+    var [left, bottom, right, top] = block.bounds;
+    if (out.schematicPaper && (left < 0 || bottom < 0 ||
+        right > out.schematicPaper.width || top > out.schematicPaper.height)) {
+      fail('schematic block ' + block.title, '区框超出图纸尺寸');
+    }
+    var frame = await eda.sch_PrimitiveRectangle.create(
+      left, top, right - left, top - bottom, 0, 0, '#65758A', 'none', 1
+    );
+    var heading = await eda.sch_PrimitiveText.modify(block.primitiveIds[0],
+      { fontSize: 19, bold: true, textColor: '#17355A' });
+    var note = await eda.sch_PrimitiveText.modify(block.primitiveIds[1],
+      { fontSize: 11, textColor: '#33465C' });
+    if (!frame || !heading || !note) fail('schematic block', '无法建立区框或设置说明样式: ' + block.title);
+    block.primitiveIds.unshift(frame.getState_PrimitiveId());
+  }
+  var annotationSave = await eda.sch_Document.save();
+  if (!annotationSave || annotationSave.ok === false) fail('schematic blocks', '无法保存区框与说明');
+  await eda.sch_Document.waitForAllDocsConsistent();
+
+  var blockIds = new Set(out.schematicBlocks.flatMap(function (block) { return block.primitiveIds; }));
+  var blockRegion = {
+    minX: Math.min(...out.schematicBlocks.map(function (b) { return b.bounds[0]; })),
+    minY: Math.min(...out.schematicBlocks.map(function (b) { return b.bounds[1]; })),
+    maxX: Math.max(...out.schematicBlocks.map(function (b) { return b.bounds[2]; })),
+    maxY: Math.max(...out.schematicBlocks.map(function (b) { return b.bounds[3]; }))
+  };
+  var annotations = await eda.sch_Document.getElementsInRegion(
+    Object.assign({}, ID, { region: blockRegion, types: ['Text', 'Rectangle'] })
+  );
+  if (!annotations || !annotations.ok) fail('schematic blocks', '无法读回区框和说明');
+  for (var annotation of annotations.value) blockIds.delete(annotation.primitiveId);
+  if (blockIds.size) fail('schematic blocks', '未能读回图元: ' + Array.from(blockIds).join(', '));
+} else {
+  await applySchematicPaper();
+}
+
+// 在活动画布上接入支线，让编辑器将 T 接写为同一个原生导线组。
+if (localRouteGroups.length) {
+  for (var group of localRouteGroups) {
+    var wireId = undefined;
+    for (var segmentPath of group.paths) {
+      var defaultName = !wireId && group.labelAt === undefined ? group.net : undefined;
+      var localWire = await eda.sch_PrimitiveWire.create(segmentPath, defaultName);
+      if (!localWire) fail('routes ' + group.net, '无法创建直连: ' + JSON.stringify(segmentPath));
+      var mergedId = localWire.getState_PrimitiveId();
+      if (wireId && mergedId !== wireId) fail('routes ' + group.net, '支线未并入同一导线组: ' + JSON.stringify(segmentPath));
+      wireId = mergedId;
+      out.wires.push({ net: group.net, primitiveId: wireId, line: segmentPath, direct: true });
+    }
+  }
+  await eda.sch_Document.save();
+  await eda.sch_Document.waitForAllDocsConsistent();
+  var hiddenRouteLabels = [];
+  for (var group of localRouteGroups) {
+    if (group.labelAt === undefined) continue;
+    var visible = group.labelAt !== false;
+    var anchor = visible ? group.labelAt : group.paths[0].slice(0, 2);
+    var netAttribute = await eda.sch_SourcePrimitiveAttribute.addNetLabel(Object.assign({}, ID, {
+      x: anchor[0], y: anchor[1], net: group.net
+    }));
+    if (!netAttribute || !netAttribute.ok) fail('route label ' + group.net, '无法设置网名: ' + JSON.stringify(netAttribute && netAttribute.error));
+    if (!visible) hiddenRouteLabels.push({ id: netAttribute.value.primitiveId, net: group.net });
+  }
+  await eda.sch_Document.waitForAllDocsConsistent();
+  for (var hiddenLabel of hiddenRouteLabels) {
+    var updatedLabel = await eda.sch_PrimitiveAttribute.modify(hiddenLabel.id, { valueVisible: false });
+    if (!updatedLabel) fail('route label ' + hiddenLabel.net, '无法隐藏区内网名');
+  }
+  await eda.sch_Document.save();
+  await eda.sch_Document.waitForAllDocsConsistent();
+}
+
 // 采集每个器件的身份键（Unique ID）与最终坐标，这是改版锁定与验收的判据
 for (var u = 0; u < out.components.length; u++) {
   var cg = await eda.sch_SourcePrimitiveComponent.get({
@@ -1413,7 +1571,11 @@ try {
     var ln1 = out.stubWires[rw1].line;
     grow(ln1[2], ln1[3]);
   }
-  var M = 140;
+  for (var section of out.schematicBlocks || []) {
+    grow(section.bounds[0], section.bounds[1]);
+    grow(section.bounds[2], section.bounds[3]);
+  }
+  var M = out.schematicBlocks ? 24 : 140;
   var region = { minX: rg.minX - M, minY: rg.minY - M, maxX: rg.maxX + M, maxY: rg.maxY + M };
 
   var rp = await eda.sch_Document.renderRegion({
@@ -1421,7 +1583,7 @@ try {
     schematicName: ID.schematicName,
     pageName: ID.pageName,
     region: region,
-    width: 1800,
+    width: out.schematicBlocks ? 2600 : 1800,
     format: 'png'
   });
   if (rp && rp.ok) {

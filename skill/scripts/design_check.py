@@ -14,6 +14,7 @@
 
 import argparse
 import json
+import math
 import re
 import sys
 
@@ -23,6 +24,88 @@ LCSC = re.compile(r"^C\d+$")
 
 def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def validate_pin_stub_length(obj, where, pin_labels):
+    if "pinStubLength" not in obj:
+        return []
+    length = obj["pinStubLength"]
+    if not pin_labels:
+        return [f"{where}pinStubLength 需要 wiringStyle 为 pin-labels"]
+    if type(length) is not int or length <= 0 or length % 5:
+        return [f"{where}pinStubLength 必须是 5 的正整数倍"]
+    return []
+
+
+def validate_routes(routes, pins, where):
+    if not isinstance(routes, list) or not routes:
+        return [f"{where}.routes 必须是非空路径数组"]
+    errors = []
+    routed = set()
+    for index, path in enumerate(routes):
+        label = f"{where}.routes[{index}]"
+        if not isinstance(path, list) or len(path) < 2:
+            errors.append(f"{label} 至少需要两个点")
+            continue
+        for point in path:
+            if isinstance(point, str) and point in pins:
+                routed.add(point)
+            elif not (isinstance(point, list) and len(point) == 2
+                      and all(_num(v) and math.isfinite(v) for v in point)):
+                errors.append(f"{label} 的点必须是该网络的引脚引用或有限的 [x, y] 坐标")
+    if len(routed) < 2:
+        errors.append(f"{where}.routes 必须直连至少两个不同的引脚")
+    return errors
+
+
+def validate_schematic_blocks(blocks, components):
+    if not isinstance(blocks, list) or not blocks:
+        return ["schematicBlocks 必须是非空数组"]
+    errors = []
+    by_ref = {part["designator"]: part for part in components
+              if isinstance(part, dict) and isinstance(part.get("designator"), str)}
+    placed = set()
+    frames = []
+    for index, block in enumerate(blocks):
+        where = f"schematicBlocks[{index}]"
+        if not isinstance(block, dict):
+            errors.append(f"{where} 必须是对象")
+            continue
+        for key in ("title", "note"):
+            value = block.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value.splitlines()) != 1:
+                errors.append(f"{where}.{key} 必须是一行非空文字")
+
+        bounds = block.get("bounds")
+        valid = (
+            isinstance(bounds, list) and len(bounds) == 4
+            and all(_num(v) and math.isfinite(v) for v in bounds)
+            and bounds[2] > bounds[0] and bounds[3] > bounds[1]
+        )
+        if not valid:
+            errors.append(f"{where}.bounds 必须是有效的 [minX, minY, maxX, maxY]")
+        else:
+            x1, y1, x2, y2 = bounds
+            for other, (left, bottom, right, top) in frames:
+                if max(x1, left) < min(x2, right) and max(y1, bottom) < min(y2, top):
+                    errors.append(f"{where} 与 schematicBlocks[{other}] 的框线区域重叠")
+            frames.append((index, bounds))
+
+        refs = block.get("components")
+        if not isinstance(refs, list) or not refs:
+            errors.append(f"{where}.components 必须是非空位号数组")
+            continue
+        for ref in refs:
+            if not isinstance(ref, str) or ref not in by_ref:
+                errors.append(f"{where} 引用了未定义的位号 {ref}")
+                continue
+            if ref in placed:
+                errors.append(f"{where} 的位号 {ref} 已被分区使用")
+            placed.add(ref)
+            x, y = by_ref[ref].get("x"), by_ref[ref].get("y")
+            if valid and (not _num(x) or not _num(y) or not (x1 < x < x2 and y1 < y < y2)):
+                errors.append(f"{where} 的位号 {ref} 需要位于区框内部的 x/y 坐标")
+    return errors
 
 
 def validate(design):
@@ -45,6 +128,8 @@ def validate(design):
         errors.append("components 必须是至少含一个器件的数组")
         comps = []
 
+    pin_labels = design.get("wiringStyle") == "pin-labels"
+    errors.extend(validate_pin_stub_length(design, "", pin_labels))
     seen = {}
     for i, c in enumerate(comps):
         where = f"components[{i}]"
@@ -73,16 +158,30 @@ def validate(design):
 
         if "rotation" in c and not _num(c["rotation"]):
             errors.append(f"{where}（{d}）rotation 必须是数字（度）")
+        errors.extend(validate_pin_stub_length(c, f"{where}.", pin_labels))
+        attribute_positions = c.get("attributePositions", {})
+        if not isinstance(attribute_positions, dict):
+            errors.append(f"{where}.attributePositions 必须使用属性名作为键")
+        else:
+            for key, position in attribute_positions.items():
+                if not (key.strip() and isinstance(position, list) and len(position) == 2
+                        and all(_num(v) and math.isfinite(v) for v in position)):
+                    errors.append(f"{where}.attributePositions[{key}] 必须是有限的 [x, y] 坐标")
 
     if comps and not any("x" in c for c in comps if isinstance(c, dict)):
         warnings.append("没有器件给坐标：将按默认间距自动排开，可读性差，建议显式给 x/y")
+
+    if design.get("schematicPaper") not in (None, "A4", "A3", "A2", "A1", "A0"):
+        errors.append("schematicPaper 必须是横向图纸 A4、A3、A2、A1 或 A0")
+
+    if "schematicBlocks" in design:
+        errors.extend(validate_schematic_blocks(design["schematicBlocks"], comps))
 
     wires = design.get("wires", [])
     if not isinstance(wires, list):
         errors.append("wires 必须是数组")
         wires = []
 
-    pin_labels = design.get("wiringStyle") == "pin-labels"
     pin_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_]+(?: [A-Za-z0-9_]+)*$") if pin_labels else PIN_REF
     if design.get("wiringStyle") not in (None, "pin-labels"):
         errors.append("wiringStyle 必须是 pin-labels，或省略以使用常规导线")
@@ -135,6 +234,18 @@ def validate(design):
                 for j, pt in enumerate(via):
                     if not (isinstance(pt, list) and len(pt) == 2 and all(_num(v) for v in pt)):
                         errors.append(f"{where} 的 via[{j}] 必须是 [x, y] 两个数字")
+        if "routes" in w:
+            if not pin_labels or via is not None:
+                errors.append(f"{where}.routes 需要 pin-labels 模式，且不能与 via 并用")
+            else:
+                errors.extend(validate_routes(w["routes"], pins, where))
+        if "routeLabel" in w:
+            label = w["routeLabel"]
+            if "routes" not in w:
+                errors.append(f"{where}.routeLabel 需要 routes")
+            elif label is not False and not (isinstance(label, list) and len(label) == 2
+                                             and all(_num(v) and math.isfinite(v) for v in label)):
+                errors.append(f"{where}.routeLabel 必须为 false 或导线上的 [x, y] 坐标")
 
     if comps and not wires:
         errors.append("没有 wires：电路没有电气连接，生成出来是孤立器件，DRC 也不会报错")

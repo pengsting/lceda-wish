@@ -100,6 +100,8 @@ def subset_design(design, redraw):
     sub["components"] = comps
     sub["wires"] = wires
     sub["skipPcb"] = True
+    sub.pop("schematicBlocks", None)
+    sub.pop("schematicPaper", None)
     return sub
 
 
@@ -235,6 +237,11 @@ def verify(design, result):
     """返回 (problems, warnings)。problems 决定 PASS/FAIL；warnings 只如实提示。"""
     problems = []
     warnings = []
+
+    blocks = design.get("schematicBlocks") or []
+    drawn = result.get("schematicBlocks") or []
+    if blocks and len(drawn) != len(blocks):
+        problems.append("原理图功能分区读回数量不符")
 
     drc = result.get("drc") or {}
     items = drc.get("items") or []
@@ -601,6 +608,9 @@ def main():
         reuse = stem
 
     if reuse:
+        if design.get("schematicBlocks") and args.full:
+            print("已有图页的分区框与说明需原地编辑，避免重复绘制。")
+            return 2
         if design.get("pcbPlacement") and not redraw:
             print("已有工程的 PCB 布局需用单独的修改流程，避免重复生成板框。")
             return 2
