@@ -38,6 +38,7 @@
 """
 
 import argparse
+import base64
 import glob
 import hashlib
 import json
@@ -51,6 +52,7 @@ sys.path.insert(0, HERE)
 
 import lceda_cli
 import preflight
+from gen import parse_netlist
 
 TEMPLATE = os.path.join(HERE, "js", "revise_inplace.js.tmpl")
 
@@ -114,6 +116,10 @@ def wire_key(w):
     return (w.get("net") or "", tuple(w.get("line") or []))
 
 
+def straight_wire_key(line):
+    return tuple(sorted((tuple(line[:2]), tuple(line[2:])))) if len(line) == 4 else ()
+
+
 def el_key(e):
     return (e.get("net") or "", round(float(e.get("x") or 0), 2), round(float(e.get("y") or 0), 2))
 
@@ -122,6 +128,7 @@ def verify_touched(ops, after):
     """逐条核对修改意图是否真的落在图上。"""
     comps = index_comps(after)
     wires = [(w.get("net") or "", tuple(w.get("line") or [])) for w in (after.get("wires") or [])]
+    wires_by_id = {w["primitiveId"]: w for w in after.get("wires") or []}
     flags = [el_key(f) for f in (after.get("flags") or [])]
     labels = [el_key(l) for l in (after.get("labels") or [])]
     problems, notes = [], []
@@ -150,8 +157,13 @@ def verify_touched(ops, after):
 
         elif op in ("move_label", "move_flag"):
             pool = (after.get("labels") if op == "move_label" else after.get("flags")) or []
-            okp = any(n == d.get("net") and near(x, d["to"][0]) and near(y, d["to"][1]) for n, x, y in
-                      [(e.get("net"), e.get("x"), e.get("y")) for e in pool])
+            if op == "move_label" and d.get("wireId"):
+                okp = any(e["primitiveId"] == d["primitiveId"] and e.get("wireId") == d["wireId"]
+                          and e["net"] == d["net"] and [e["x"], e["y"]] == d["to"]
+                          and e["rotation"] == d["rotation"] for e in pool)
+            else:
+                okp = any(e.get("net") == d.get("net") and near(e.get("x"), d["to"][0])
+                          and near(e.get("y"), d["to"][1]) for e in pool)
             if not okp:
                 problems.append(f"{op} 未生效：{d.get('net')} 期望 {d['to']}")
             else:
@@ -173,6 +185,25 @@ def verify_touched(ops, after):
                 problems.append(f"新增导线未在图上找到：{d.get('net')} {d.get('line')}")
             else:
                 notes.append(f"新增导线 {d.get('net')} {d.get('line')}")
+
+        elif op == "resize_wire":
+            wire = wires_by_id.get(d["resultId"])
+            if d.get("segments"):
+                expected_shape = sorted(straight_wire_key(line) for line in d["segments"])
+                actual_shape = sorted(straight_wire_key(line) for line in (wire or {}).get("segments", []))
+            else:
+                expected_shape = straight_wire_key(d["line"])
+                actual_shape = straight_wire_key((wire or {}).get("line", []))
+            if not wire or wire.get("net") != d["net"] or actual_shape != expected_shape:
+                problems.append(f"導線 {d['net']} 重開後的端點或分支不符")
+            expected = d["label"]
+            actual = next((label for label in after.get("labels") or []
+                           if label["primitiveId"] == expected["primitiveId"]), None)
+            if (not actual or actual.get("wireId") != d["resultId"] or actual.get("net") != d["net"]
+                    or [actual["x"], actual["y"]] != expected["point"]
+                    or actual["rotation"] != expected["rotation"]
+                    or (expected.get("visible") is True and actual.get("visible") is not True)):
+                problems.append(f"導線 {d['net']} 重開後的網標位置或顯示不符")
 
         elif op == "remove_wire":
             if (d.get("net"), tuple(d.get("line") or [])) in wires:
@@ -215,8 +246,15 @@ def verify_untouched(ops, before, after, results=()):
                             f"{c['x']},{c['y']},rot{c.get('rotation')} -> {n['x']},{n['y']},rot{n.get('rotation')}")
 
     if not any(o.get("op") in OPS_TOUCHING_WIRES for o in ops):
-        bw = sorted(wire_key(w) for w in (before.get("wires") or []))
-        aw = sorted(wire_key(w) for w in (after.get("wires") or []))
+        resized = {op["primitiveId"] for op in ops if op.get("op") == "resize_wire"}
+        replacements = {r["detail"]["resultId"] for r in results
+                        if r.get("op") == "resize_wire" and r.get("ok")}
+        def compare_wires(snapshot, skipped):
+            return sorted((w.get("primitiveId") if resized else "", wire_key(w))
+                          for w in snapshot.get("wires") or [] if w.get("primitiveId") not in skipped)
+
+        bw = compare_wires(before, resized)
+        aw = compare_wires(after, replacements)
         if bw != aw:
             problems.append(f"未点名导线却发生变化：改前 {len(bw)} 条 / 改后 {len(aw)} 条")
 
@@ -226,6 +264,11 @@ def verify_untouched(ops, before, after, results=()):
             if r.get("ok") and r.get("op") == operation
             and (r.get("detail") or {}).get("primitiveId")
         }
+        if operation == "move_label":
+            for record in results:
+                if record.get("ok") and record.get("op") == "resize_wire":
+                    detail = record["detail"]
+                    moved.update((detail["oldLabelId"], detail["label"]["primitiveId"]))
         def points(snapshot):
             return sorted((el_key(e), e.get("primitiveId"), e.get("rotation", 0))
                           for e in snapshot.get(kind) or [] if e.get("primitiveId") not in moved)
@@ -291,6 +334,63 @@ def summarize(snap):
     }
 
 
+def replace_schematic(source, target, expected_current, expected_replacement):
+    fd, staged = tempfile.mkstemp(prefix=".wish-restore-", dir=os.path.dirname(target))
+    os.close(fd)
+    try:
+        shutil.copyfile(source, staged)
+        if digest(staged) != expected_replacement or digest(target) != expected_current:
+            raise ValueError("圖頁或備份已更新，取消撤銷。")
+        os.replace(staged, target)
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+
+
+def restore_review_snapshot(args, proj, source, current_backup, current_digest, snapshot, expected_netlist, payload):
+    target_digest = snapshot["digest"]
+    try:
+        replace_schematic(snapshot["path"], source, current_digest, target_digest)
+    except (ValueError, OSError) as exc:
+        print(f"無法回復圖頁：{exc}")
+        return 2
+
+    session = None
+    try:
+        session = lceda_cli.open_session(path=proj, headless=True)
+        result = invoke(session, {**payload, "dryRun": True}, timeout=args.timeout)
+        actual = {name: sorted(f"{ref}-{pin}" for ref, pin in pins)
+                  for name, pins in parse_netlist(result.get("netlistAfter") or "").items()}
+        if result.get("error") or not result.get("before") or actual != expected_netlist:
+            raise ValueError("重開後的網表與原圖不一致。")
+        if args.zoom_out and result.get("zoomB64"):
+            with open(args.zoom_out, "wb") as output:
+                output.write(base64.b64decode(result["zoomB64"]))
+    except Exception as exc:
+        error = str(exc)
+    else:
+        error = None
+    finally:
+        if session:
+            try:
+                lceda_cli.close_session(session, required=True)
+            except Exception as exc:
+                print(f"無法確認驗收會話已關閉：{exc}。撤銷前的備份：{current_backup}")
+                return 3
+
+    if not error and digest(source) != target_digest:
+        error = "重開後的圖頁與原始備份不一致。"
+    if error:
+        print(f"撤銷未通過驗收：{error}")
+        try:
+            replace_schematic(current_backup, source, target_digest, current_digest)
+        except (OSError, ValueError) as exc:
+            print(f"無法自動回到撤銷前：{exc}。備份：{current_backup}")
+        return 1
+    print(f"PASS：已回復原始圖頁，重開後核對 {len(actual)} 個網路。")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="原地改已有原理图（同一工程内修改）")
     ap.add_argument("--name", help="工程目录名（默认在 Documents/LCEDA-Pro/projects 下找）")
@@ -306,7 +406,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=600)
     args = ap.parse_args()
 
-    ok, info = preflight.check()
+    ok, info = preflight.check(require_endpoint=False)
     if not ok:
         print("环境不满足:", info)
         return 2
@@ -331,9 +431,8 @@ def main():
     elif args.ops:
         ops = json.loads(args.ops)
 
-    if args.list and not ops:
-        pass
-    elif not ops:
+    snapshot = payload_meta.get("restoreBackup")
+    if not (args.list or ops or snapshot is not None):
         print("没有给出任何修改（--patch / --ops），也不在 --list 模式。")
         return 2
 
@@ -342,10 +441,26 @@ def main():
         print("工程里找不到 .esch2 源文件：", proj)
         return 2
 
+    bdir = os.path.realpath(os.path.join(os.path.dirname(proj), ".wish-backup"))
+    if snapshot is not None:
+        if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("path"), str)
+                or not isinstance(snapshot.get("digest"), str)):
+            print("缺少原始圖頁的備份資訊。")
+            return 2
+        backup = os.path.realpath(snapshot["path"])
+        if (args.list or args.no_backup or ops or not payload_meta.get("expectedSourceDigest")
+                or not isinstance(payload_meta.get("expectedNetlist"), dict)
+                or os.path.dirname(backup) != bdir
+                or not os.path.basename(backup).startswith(os.path.basename(ef) + ".")
+                or not backup.endswith(".bak") or not os.path.isfile(backup)
+                or len(glob.glob(os.path.join(os.path.dirname(proj), "sch", "**", "*.esch2"), recursive=True)) != 1):
+            print("只能回復此單頁工程中經核對的備份。")
+            return 2
+
     print(f"工程    : {os.path.basename(os.path.dirname(proj))}")
     print(f"源文件  : {ef}")
 
-    if ops:
+    if ops or snapshot:
         try:
             sessions = lceda_cli.list_sessions()
         except Exception as exc:
@@ -361,9 +476,14 @@ def main():
             print("目标工程已有活动会话。请先保存并关闭该工程，再执行修改。")
             return 2
 
+    before_hash = digest(ef)
+    expected_digest = payload_meta.get("expectedSourceDigest")
+    if expected_digest is not None and before_hash != expected_digest:
+        print("圖頁已更新，請以最新報告重新開啟審查。")
+        return 2
+
     bpath = None
-    if not args.no_backup and ops:
-        bdir = os.path.join(os.path.dirname(proj), ".wish-backup")
+    if not args.no_backup and (ops or snapshot):
         os.makedirs(bdir, exist_ok=True)
         fd, bpath = tempfile.mkstemp(prefix=f"{os.path.basename(ef)}.", suffix=".bak", dir=bdir)
         os.close(fd)
@@ -375,8 +495,6 @@ def main():
             shutil.copy2(bpath, ef)
             print(f"已从备份还原图纸: {bpath}")
 
-    before_hash = digest(ef)
-
     zoom = None
     if args.zoom:
         try:
@@ -387,6 +505,10 @@ def main():
     payload = {"ops": ops, "dryRun": bool(args.list and not ops), "render": bool(args.render)}
     if zoom:
         payload["zoomRegion"] = zoom
+    if snapshot:
+        payload["hideLabelWires"] = payload_meta.get("hideLabelWires", [])
+        return restore_review_snapshot(args, proj, ef, bpath, before_hash, snapshot,
+                                       payload_meta["expectedNetlist"], payload)
     if args.list:
         payload["render"] = True   # 只读模式也要出图，否则没法判断"现在长什么样"
         payload["pins"] = True     # 列出每个器件的引脚坐标，改线时不用靠猜
@@ -444,7 +566,6 @@ def main():
                 json.dump({"mode": "list", "snapshot": before}, f, ensure_ascii=False, indent=1)
             print(f"\n快照已写入 {args.report}")
         if args.render and result.get("renderB64"):
-            import base64
             raw = base64.b64decode(result["renderB64"])
             out_path = os.path.abspath(args.render)
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -454,7 +575,6 @@ def main():
         elif args.render:
             print(f"渲染图未取到：{result.get('renderErr') or '无返回'}")
         if args.zoom and result.get("zoomB64"):
-            import base64
             raw = base64.b64decode(result["zoomB64"])
             zp = os.path.abspath(args.zoom_out or (os.path.splitext(args.render or "zoom.png")[0] + "_zoom.png"))
             with open(zp, "wb") as f:
@@ -472,9 +592,21 @@ def main():
     reopened = None
     try:
         session2 = lceda_cli.open_session(path=proj, headless=True)
-        rp = {"ops": [], "dryRun": True, "render": bool(args.render)}
+        label_ids = [rec["detail"]["label"]["primitiveId"] for rec in result.get("ops") or []
+                     if rec.get("op") == "resize_wire" and rec.get("ok")]
+        label_ids.extend(rec["detail"]["primitiveId"] for rec in result.get("ops") or []
+                         if rec.get("op") == "move_label" and rec.get("ok") and rec["detail"].get("wireId"))
+        wire_ids = [rec["detail"]["resultId"] for rec in result.get("ops") or []
+                    if rec.get("op") == "resize_wire" and rec.get("ok") and rec["detail"].get("segments")]
+        rp = {"ops": [], "dryRun": True, "render": bool(args.render), "labelIds": label_ids, "wireIds": wire_ids}
         if zoom:
             rp["zoomRegion"] = zoom
+            replacements = {rec["detail"]["primitiveId"]: rec["detail"]["resultId"]
+                            for rec in result.get("ops") or []
+                            if rec.get("op") == "resize_wire" and rec.get("ok")}
+            rp["hideLabelWires"] = [
+                replacements.get(wire_id, wire_id) for wire_id in payload_meta.get("hideLabelWires", [])
+            ]
         reopened = invoke(session2, rp, timeout=args.timeout)
     except Exception as exc:
         print(f"重开核验失败: {exc}")
@@ -491,6 +623,8 @@ def main():
     problems, notes = [], []
     if not persisted:
         problems.append("未能读取重开后的图页")
+    if payload_meta.get("hideLabelWires") and digest(ef) != after_hash:
+        problems.append("審查出圖時圖頁檔案發生變化，已取消本次操作。")
 
     for rec in result.get("ops") or []:
         if not rec.get("ok"):
@@ -509,7 +643,17 @@ def main():
 
     # 网表比对：挪标签/挪符号最容易"看着只是移了一下，其实网络断了"
     nb = parse_nets(result.get("netlistBefore"))
-    na = parse_nets((reopened or {}).get("netlistAfter") or result.get("netlistAfter"))
+    reopened_netlist = (reopened or {}).get("netlistAfter")
+    na = parse_nets(reopened_netlist or result.get("netlistAfter"))
+    expected_netlist = payload_meta.get("expectedNetlist")
+    if expected_netlist is not None:
+        for description, text in (("原圖", result.get("netlistBefore")), ("重開後", reopened_netlist)):
+            actual = {name: sorted(f"{ref}-{pin}" for ref, pin in pins)
+                      for name, pins in parse_netlist(text or "").items()}
+            if actual != expected_netlist:
+                changed = [name for name in sorted(set(actual) | set(expected_netlist))
+                           if actual.get(name) != expected_netlist.get(name)]
+                problems.append(f"{description}的網表與審查報告不符：{', '.join(changed[:5])}")
     if ops and (nb or na):
         if nb != na:
             if (payload_meta.get("allowNetChange") is True):
@@ -541,7 +685,6 @@ def main():
             print("  +", n)
 
     if args.render and (reopened or {}).get("renderB64"):
-        import base64
         raw = base64.b64decode(reopened["renderB64"])
         out_path = os.path.abspath(args.render)
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -552,7 +695,6 @@ def main():
         print(f"\n渲染图未取到：{(reopened or {}).get('renderErr') or '无返回'}")
 
     if args.zoom and (reopened or {}).get("zoomB64"):
-        import base64
         raw = base64.b64decode(reopened["zoomB64"])
         zp = os.path.abspath(args.zoom_out or (os.path.splitext(args.render or "zoom.png")[0] + "_zoom.png"))
         with open(zp, "wb") as f:
@@ -569,6 +711,7 @@ def main():
                 "opResults": result.get("ops"),
                 "save": result.get("save"),
                 "diskChanged": disk_changed,
+                "sourceBackup": {"path": bpath, "digest": before_hash} if bpath else None,
                 "before": before,
                 "afterInSession": after,
                 "afterReopened": persisted,

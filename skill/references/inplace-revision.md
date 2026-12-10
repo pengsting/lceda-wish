@@ -158,7 +158,7 @@ python scripts/revise_inplace.py --name <工程名> --list \
 
 ```
 工程「preston-xxx」已经存在。要改它，请用 --into（不会新建）：
-  整页重画、工程不变: python gen.py --design d.json --into preston-xxx
+  整页重画须取得同意: python scripts/gen.py --design d.json --into preston-xxx --full
   只重画一小块      : python gen.py --design d.json --into preston-xxx --redraw C3
   确实要另开一版    : 加 --new
 ```
@@ -234,4 +234,4 @@ PASS 且图对，再扩到整块。
 
 EDA 对命名导线强制显示网名。实测：删掉导线再把同样的线**不加 net** 重加，
 它会自动变成 `$1N53` 这样的临时网名，并且在 T 接处**不并网**（电容直接悬空）。
-结论：**不要用"去名"来消叠字**，它不是数据问题，是显示开关。
+保留網名供網表比對。區內直連組可設定 `routeLabel: false`，跨區網標保留在接口線上。本機審查頁重開後出圖時會套用區內網名隱藏設定。

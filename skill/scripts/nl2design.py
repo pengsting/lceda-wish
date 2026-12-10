@@ -12,7 +12,7 @@
    产物是一段可直接粘贴的完整提示词，Agent 照着输出 design.json，
    再用 design_check.py 校验。
 
-两种路径的产物都要过 design_check，校验不通过则把错误回灌给模型重试一次。
+两种路径的产物都要过 design_check。接口默认调用一次，可指定 --repair-once 追加一次修正。
 翻译失败不会静默通过：脚本退出码非 0，错误原样列出。
 """
 
@@ -40,6 +40,11 @@ CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创
 按设计适用范围确认用途、输入来源和电压范围、各输出电压与持续/峰值负载、
 主控与接口、端子/连接器参数，以及影响选型的板框或装配约束。
 复用用户已经给出的答案，不重复提问。小型单功能电路无需回答与其无关的整板问题。
+尚无选型偏好时，可在需要用户选择的项中提供「我有指定型号」和「让我推荐」。
+用户选择「让我推荐」即委托选型。依据已确认的用途和约束选择并说明依据，合理默认值需简要注明。
+只追问影响电路的缺项。例如补光模块询问供电、照明和调光需求，型号可由你推荐。
+按本次设计追问会影响选型的缺项。若只知道 24V 且需选板端接头，先问外部是裸线或有现成插头。
+有现成插头时按需要确认型号或照片、配对端、脚位及极性；端子额定值依据电压和负载。已知接口直接复用。
 用户可以指定型号或委托选型。委托时依据实际约束与已核实的器件资料选择；
 如果缺少决定性规格、引脚证据或库料号，列出待确认项，不提交可生成的设计。
 改版输入若缺少基线或授权范围，先索取缺少的资料。
@@ -55,8 +60,11 @@ CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创
 所有独立子电路采用连续正交实线连接相邻元件。先画内部拓扑、去耦、反馈与回流，再安排输入、输出、
 供电和跨区讯号的网标。禁止用同名短线代替区内元件之间的直连。线路拥挤时先重排元件或规划分页。
 接口和处理芯片分区时将端接及保护直接接到接口、去耦直接接到芯片。跨区网标放在两区接口线上。
+使用 pin-labels 和 schematicBlocks 时，凡区内有相连器件，用 routes 写出实际连接。
+同区稳压器与电容、接头与端接、芯片与去耦及复位电路均须沿线读得出连接关系。
 
 字段（除标注可选外都是必填）：
+- skipPcb: 可选布尔值；用户只要原理图或要求先确认原理图时填 true。
 - title: string，英文短横线命名，如 5v-to-3v3-ldo（不要中文、不要空格）
 - description: string，一句话说明这块板子做什么
 - components: array，每个元素：
@@ -66,8 +74,9 @@ CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创
     pinStubLength: 可选，用于 pin-labels 模式的该器件所有网标引线长度（5 的正整数倍）
 - wiringStyle: 可选 "pin-labels"；结合等长网标引线和区内直连，缺省使用常规导线。
 - pinStubLength: 可选，pin-labels 模式下的全图默认网标引线长度（缺省 45）。
-- wires: array，常规导线每项是一段两引脚连接；pin-labels 每项列出该网的全部引脚：
-    pins: [string, string]，格式 位号.引脚号，如 ["U1.1","C1.1"]
+- wires: array，常规导线每项连接两个引脚；pin-labels 每项列出一个直连组或跨区引线的全部引脚，同名可分组：
+    pins: string 数组，元素格式为 位号.物理脚号，如 ["U1.1","C1.1"]。
+        常规导线正好两脚；pin-labels 可列一个或多个，同一功能区共同连接的脚用 routes。
     net: string 网络名，同名即同网；电源用 VBUS / +3V3 / +5V / GND，信号用含义名
     via: 可选，坐标数组 [[x,y],...] 折点。当两个引脚之间夹着别的引脚时**必须**给折点绕开，
          否则导线会从中间引脚穿过造成短路
@@ -91,38 +100,16 @@ CONTRACT = """你是硬件工程师，负责把一句话需求翻译成嘉立创
    - 100nF 0603 C14663：1、2
    - 10uF 0603 C15850：1、2
 2. 每个网络至少要有一段导线，孤立器件要被指出或连上。
-3. 不要输出 EDA 里的网络标签/电源符号，本版本只支持「器件 + 导线 + 网络名」。
+3. 區內導線填 routes，內部網名用 routeLabel: false。跨區以同名網標連接，引線等長。
 4. 参考器件和样例仅供理解字段和引脚格式。不得因为缺少型号就代入样例器件。
-
-参考样例（完整、可直接照结构写）：
-{samples}
 
 请就以下输入返回待确认问题，或在需求完整时返回 design.json：
 {request}
 """
 
 
-def load_samples(limit=3):
-    """从 cases 里摘真实需求单当少样本示例，避免提示词与实际格式漂移。"""
-    root = os.path.abspath(os.path.join(HERE, "..", ".."))
-    picks = [
-        os.path.join(root, "cases", "a-coldstart", "design.json"),
-        os.path.join(root, "cases", "d-power", "design.json"),
-        os.path.join(root, "cases", "b-revise", "revise.json"),
-    ]
-    out = []
-    for p in picks[:limit]:
-        if not os.path.exists(p):
-            continue
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-        d.pop("faults", None)
-        out.append(json.dumps(d, ensure_ascii=False, indent=2))
-    return "\n\n".join(out) if out else "（无样例，按字段说明生成）"
-
-
-def build_prompt(request, samples=None):
-    return CONTRACT.replace("{samples}", samples or load_samples()).replace("{request}", request)
+def build_prompt(request):
+    return CONTRACT.replace("{request}", request)
 
 
 def extract_json(text):
@@ -178,7 +165,7 @@ class NeedsInput(Exception):
         super().__init__("设计需求需要确认")
 
 
-def translate(request, model, base_url, api_key, repairs=1):
+def translate(request, model, base_url, api_key, repairs=0):
     prompt = build_prompt(request)
     raw = call_model(prompt, model, base_url, api_key)
     for attempt in range(repairs + 1):
@@ -203,7 +190,7 @@ def translate(request, model, base_url, api_key, repairs=1):
             return design, warnings
         if attempt == repairs:
             raise SystemExit(
-                "翻译结果未通过校验（" + str(len(errors)) + " 处），已重试仍失败：\n  - "
+                "翻译结果未通过校验（" + str(len(errors)) + " 处）：\n  - "
                 + "\n  - ".join(errors))
         raw = call_model(
             prompt + "\n\n上一次的输出有以下错误，请逐条修正后重新输出完整 JSON：\n  - "
@@ -235,6 +222,7 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--print-prompt", action="store_true",
                     help="只输出提示词，不调模型（交给任意 Agent 翻译）")
+    ap.add_argument("--repair-once", action="store_true", help="输出校验失败时额外调用模型一次")
     ap.add_argument("--probe", action="store_true",
                     help="只探测接口与可用模型，不生成需求单、不消耗 token")
     args = ap.parse_args()
@@ -308,7 +296,8 @@ def main():
         return 2
 
     try:
-        design, warnings = translate(args.prompt, args.model, args.base_url, args.api_key)
+        design, warnings = translate(
+            args.prompt, args.model, args.base_url, args.api_key, repairs=int(args.repair_once))
     except NeedsInput as exc:
         print(json.dumps({"needsInput": exc.questions}, ensure_ascii=False, indent=2))
         return 3

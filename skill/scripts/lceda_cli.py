@@ -122,6 +122,10 @@ def matching_user_sessions(path, sessions):
     """
     target = os.path.normcase(os.path.realpath(path))
     name = os.path.basename(target.rstrip("\\/"))
+    names = {name}
+    stem, ext = os.path.splitext(name)
+    if ext.casefold() == ".eprj3":
+        names.update((stem, os.path.basename(os.path.dirname(target))))
     hits = []
     for session in sessions:
         if session.get("origin") != "user" or session.get("status") != "alive":
@@ -134,7 +138,7 @@ def matching_user_sessions(path, sessions):
                 hits.append(session)
             continue
         title = (session.get("title") or "").split(" | ", 1)[0].strip()
-        if title and os.path.normcase(title) == os.path.normcase(name):
+        if title and os.path.normcase(title) in names:
             hits.append(session)
     return hits
 

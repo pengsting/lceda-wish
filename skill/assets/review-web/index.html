@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>原理圖審查 · lceda-wish</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-symbol" aria-hidden="true">⌁</span><span>lceda-wish</span></div>
+    <div class="project-nav"><span>工程</span><span aria-hidden="true">/</span><strong id="project">載入中</strong></div>
+    <span class="mode-badge" id="mode">本機</span>
+    <a id="offline-download" class="offline-download" href="/offline.html" download="lceda-wish-review.html" hidden>下載離線版</a>
+  </header>
+  <main class="workspace">
+    <header class="project-header">
+      <div><p class="page-name" id="page-name">原理圖</p><h1>原理圖審查</h1></div>
+      <dl class="metrics" id="metrics" aria-label="工程統計"></dl>
+    </header>
+    <div id="load-error" class="message error" role="alert" hidden></div>
+    <div class="workbench" id="workbench" hidden>
+      <aside class="sidebar panel" aria-label="原理圖瀏覽">
+        <section>
+          <h2>功能區塊</h2>
+          <nav id="blocks" class="block-list" aria-label="功能區塊"></nav>
+        </section>
+        <section class="parts-pane">
+          <h2>元件</h2>
+          <label class="sr-only" for="part-search">搜尋元件</label>
+          <input id="part-search" type="search" placeholder="搜尋位號或料號">
+          <ul id="parts" class="part-list"></ul>
+        </section>
+      </aside>
+      <section class="drawing panel" aria-label="原理圖畫布">
+        <div class="drawing-header">
+          <div><h2 id="view-title">全頁原理圖</h2><p id="view-note"></p></div>
+          <div class="view-tabs" role="group" aria-label="原理圖檢視模式">
+            <button id="compare-view" aria-pressed="false" hidden>並排</button>
+            <button id="current-view" aria-pressed="true">目前</button>
+            <button id="original-view" aria-pressed="false">修改前</button>
+          </div>
+        </div>
+        <div class="stage" id="stage">
+          <div class="sheet-pane" id="original-pane" hidden>
+            <div class="sheet-caption" id="original-caption">修改前</div>
+            <canvas id="original-diagram" aria-label="修改前原理圖">修改前原理圖</canvas>
+          </div>
+          <div class="sheet-pane">
+            <div class="sheet-caption" id="current-caption" hidden>修改後</div>
+            <canvas id="diagram" aria-label="嘉立創 EDA 原理圖預覽">原理圖預覽</canvas>
+          </div>
+        </div>
+        <footer class="drawing-footer">
+          <span id="canvas-hint">選擇區塊可放大檢視</span>
+          <div class="drawing-actions">
+            <button id="focus-change" class="text-button" aria-pressed="false" hidden>放大變更</button>
+            <button id="reset-view" class="text-button">回到全頁</button>
+          </div>
+        </footer>
+      </section>
+      <aside class="inspector panel" aria-label="網路與變更">
+        <section>
+          <h2>網路</h2>
+          <label class="sr-only" for="net-select">檢視網路</label>
+          <select id="net-select"></select>
+          <ul id="members" class="members" aria-label="網路接腳"></ul>
+        </section>
+        <section id="part-move" hidden>
+          <h2>元件微調 <span id="move-designator" class="reference"></span></h2>
+          <p id="move-help" class="small"></p>
+          <div class="move-control">
+            <label><span id="move-axis">位置</span><input id="part-position" type="number" step="5" aria-describedby="move-help"></label>
+            <button id="preview-part" class="secondary">預覽位移</button>
+          </div>
+        </section>
+        <section id="label-change" class="change-pane">
+          <h2>網標調整</h2>
+          <label class="sr-only" for="label-select">網標位置</label>
+          <select id="label-select"></select>
+          <p id="label-help" class="small"></p>
+          <div id="coordinates" class="coordinates" hidden>
+            <label>X <input id="position-x" type="number" step="1"></label>
+            <label>Y <input id="position-y" type="number" step="1"></label>
+          </div>
+          <button id="preview" class="secondary" hidden>預覽位置</button>
+        </section>
+        <section id="result-pane" hidden>
+          <h2>變更</h2>
+          <div id="comparison" class="comparison" hidden>
+            <dl><div><dt id="before-label">修改前</dt><dd id="before"></dd></div>
+            <div><dt id="after-label">修改後</dt><dd id="after"></dd></div></dl>
+            <p id="comparison-note"></p>
+          </div>
+          <button id="apply" class="primary" hidden>套用至工程</button>
+          <button id="cancel-preview" class="secondary" hidden>取消預覽</button>
+          <button id="undo" class="secondary" hidden>撤銷上一次改圖</button>
+          <p id="message" class="message" role="status" aria-live="polite" hidden></p>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

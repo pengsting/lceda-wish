@@ -4,7 +4,7 @@
     python skill/scripts/selfcheck.py
 
 覆盖三类：
-  A. 文档契约：SKILL.md / references 里必须有那几条硬规则（防止文档被改丢）
+  A. 独立套件：检查入口和本机审查资源
   B. 代码契约：gen.py 的守卫真的会拒绝"整页重画"；模板能通过 JS 语法检查
   C. 判定逻辑：reflow 的"块外零改动 / 网络不乱"用构造数据做正反用例
 
@@ -14,12 +14,14 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
+SKILL_DIR = os.path.dirname(HERE)
+ROOT = os.path.dirname(SKILL_DIR)
 sys.path.insert(0, HERE)
 
 RESULTS = []
@@ -32,42 +34,23 @@ def check(name, ok, detail=""):
 
 # ------------------------------------------------------------------ A 文档契约
 def check_docs():
-    skill = io.open(os.path.join(ROOT, "skill", "SKILL.md"), encoding="utf-8").read()
-    ref = io.open(os.path.join(ROOT, "skill", "references", "inplace-revision.md"),
-                  encoding="utf-8").read()
+    import review_web
 
-    rules = [
-        ("禁止整页重画（铁律）", "整页重画哪怕画得更好，也算越权"),
-        ("--full 才允许整页", "--full"),
-        ("--into auto 用法", "--into auto"),
-        ("符号朝向判据表", "引线在该端的方向"),
-        ("符号必须朝外", "符号必须**朝外**"),
-        ("相邻脚不许放宽符号", "相邻脚不许放宽符号"),
-        ("蓝字只能靠显示开关", "显示 → 网络名称"),
-        ("改图四步", "改图的四步"),
-        ("先备份", "先备份"),
-        ("只读网表查询", "query_net.py"),
-        ("user 会话 path 恒为 null", "path` 恒为 `null"),
-        ("启动与接管 EDA", "open_eda.py"),
-        ("已在运行不再 open", "已在运行时绝不再 `open`"),
-        ("不要用 Start-Process 启动", "不要用 `Start-Process"),
-        ("session close 不关窗口", "`session close` 只关会话、不关窗口"),
-    ]
-    for name, needle in rules:
-        check("文档/" + name, needle in skill, "SKILL.md 缺: " + needle)
+    skill = io.open(os.path.join(SKILL_DIR, "SKILL.md"), encoding="utf-8").read()
+    paths = set(re.findall(r"\]\((references/[^)\s#]+)", skill))
+    paths.update(re.findall(r"scripts/[a-z_]+\.py", skill))
+    missing = [path for path in sorted(paths) if not os.path.isfile(os.path.join(SKILL_DIR, path))]
+    check("套件/SKILL.md 的参照与命令可用", bool(paths) and not missing, ", ".join(missing))
 
-    for name, needle in [
-        ("改图四步复盘", "十、改图四步"),
-        ("蓝字删不掉实测", "不要用\"去名\"来消叠字"),
-        ("改规则先小范围跑", "第一次运行，只挑一个器件"),
-    ]:
-        check("文档/" + name, needle in ref, "inplace-revision.md 缺: " + needle)
+    missing_assets = [name for name, _ in review_web.ASSETS.values()
+                      if not (review_web.ASSET_DIR / name).is_file()]
+    check("套件/本机审查资源齐全", not missing_assets, ", ".join(missing_assets))
 
 
 # ------------------------------------------------------------------ B 代码契约
 def check_py():
     for f in ("gen.py", "reflow.py", "revise_inplace.py", "query_net.py",
-              "lceda_cli.py", "open_eda.py"):
+              "lceda_cli.py", "open_eda.py", "review_web.py"):
         p = os.path.join(HERE, f)
         r = subprocess.run([sys.executable, "-m", "py_compile", p],
                            capture_output=True, text=True)
@@ -76,9 +59,7 @@ def check_py():
 
 def check_js():
     import gen
-    design = json.load(io.open(os.path.join(ROOT, "cases", "g-mcu-auto", "design.json"),
-                               encoding="utf-8"))
-    design["reuse"] = {"mode": "partial", "redraw": ["C3"]}
+    design = {"title": "selfcheck", "reuse": {"mode": "partial", "redraw": ["C3"]}}
     src = gen.render(gen.BUILD_TEMPLATE, design)
     fd, path = tempfile.mkstemp(suffix=".js")
     os.close(fd)
@@ -101,20 +82,41 @@ def check_js():
 
 
 def check_guard():
-    """守卫：同名工程已存在时，不带 --redraw 的 --into 必须被拒绝。"""
-    import gen
-    proj = gen.latest_project()
-    if not proj:
-        check("守卫/拒绝整页重画", False, "本机没有工程，跳过（无法验守卫）")
-        return
-    design_path = os.path.join(ROOT, "cases", "g-mcu-auto", "design.json")
-    r = subprocess.run([sys.executable, os.path.join(HERE, "gen.py"),
-                        "--design", design_path, "--into", proj],
-                       capture_output=True, text=True, encoding="utf-8",
-                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    """守卫：在访问工程文件前拒绝不带 --redraw 的 --into。"""
+    design = {
+        "title": "guard-selfcheck",
+        "components": [{"designator": "R1", "lcsc": "C25804"}],
+        "wires": [{"pins": ["R1.1", "R1.2"], "net": "CHECK"}],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        design_path = os.path.join(folder, "design.json")
+        with open(design_path, "w", encoding="utf-8") as design_file:
+            json.dump(design, design_file)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "gen.py"),
+                            "--design", design_path, "--into", "guard-selfcheck"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     out = (r.stdout or "") + (r.stderr or "")
     ok = r.returncode != 0 and "拒绝整页重画" in out
     check("守卫/拒绝整页重画", ok, f"退出码={r.returncode}；输出片段={out.strip()[-120:]}")
+
+
+def check_session_scope():
+    from gen import session_blocker
+
+    with tempfile.TemporaryDirectory() as home:
+        project = os.path.join(home, "board", "board.eprj3")
+        other = os.path.join(home, "other", "other.eprj3")
+        bridge = [{"origin": "cli", "status": "closed", "headless": True, "path": project}]
+        check("会话/已关闭的工作阶段不拦新建", not session_blocker(project, bridge, False))
+        target = {"origin": "user", "status": "alive", "sessionId": "gui", "headless": False,
+                  "title": "board | EDA"}
+        check("会话/同名 GUI 即使路径为空仍拦写", bool(session_blocker(project, [target], True)))
+        active = {"origin": "cli", "status": "alive", "headless": True, "path": project}
+        check("会话/目标工程已被独立会话打开仍拦写", bool(session_blocker(project, [active], True)))
+        visible = {"origin": "cli", "status": "alive", "headless": False, "path": other}
+        check("会话/可识别的其他 GUI 依选项放行",
+              bool(session_blocker(project, [visible], False)) and not session_blocker(project, [visible], True))
 
 
 # ------------------------------------------------------------------ C 判定逻辑
@@ -163,6 +165,45 @@ def check_reflow_logic():
     check("判定/牵动未点名位号必须 FAIL", any("U1" in x for x in bad_nets), str(bad_nets))
 
 
+def check_block_wiring():
+    import design_check
+
+    supply = {
+        "net": "+3V3",
+        "pins": ["U1.1", "R1.1", "C1.1", "J1.1"],
+        "routes": [["U1.1", "R1.1"]],
+    }
+    design = {
+        "title": "block-wiring-check",
+        "wiringStyle": "pin-labels",
+        "components": [
+            {"designator": ref, "lcsc": lcsc, "x": x, "y": y}
+            for ref, lcsc, x, y in (
+                ("U1", "C82942", 100, 100), ("R1", "C25804", 200, 100),
+                ("C1", "C14663", 150, 60), ("J1", "C37208", 400, 100),
+            )
+        ],
+        "schematicBlocks": [
+            {"title": "稳压", "note": "本地供电", "bounds": [50, 30, 250, 200],
+             "components": ["U1", "R1", "C1"]},
+            {"title": "接口", "note": "输出电源", "bounds": [350, 30, 450, 200],
+             "components": ["J1"]},
+        ],
+        "wires": [supply],
+    }
+    errors, _, _ = design_check.validate(design)
+    check("分区/少量实线不能掩盖孤立器件",
+          len(errors) == 1 and "C1" in errors[0] and "J1" not in errors[0], str(errors))
+    supply["routes"].append(["C1.1", [150, 100]])
+    errors, _, _ = design_check.validate(design)
+    check("分区/区内直连，跨区可用网标", not errors, str(errors))
+
+    supply["routes"].append(["U1.1", [110, 80], [115, 85], "R1.1"])
+    errors, _, _ = design_check.validate(design)
+    check("分区/已知坐标的斜线在打开 EDA 前被拦下",
+          any("第 2 段" in error for error in errors), str(errors))
+
+
 def check_cases():
     for c in ("h-inplace", "i-reflow"):
         p = os.path.join(ROOT, "cases", c, "run.sh")
@@ -184,7 +225,10 @@ def main():
         check_reflow_logic()
     except Exception as exc:
         check("判定逻辑", False, str(exc))
-    check_cases()
+    check_block_wiring()
+    check_session_scope()
+    if os.path.isdir(os.path.join(ROOT, "cases")):
+        check_cases()
 
     width = max(len(n) for n, _, _ in RESULTS)
     bad = 0

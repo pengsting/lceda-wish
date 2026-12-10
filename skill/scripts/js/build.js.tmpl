@@ -397,8 +397,17 @@ if (REUSE) {
 var pinMap = {};
 for (var k = 0; k < DESIGN.components.length; k++) {
   var c = DESIGN.components[k];
-  var dev = await eda.lib_Device.getByLcscIds(c.lcsc);
-  if (!dev) fail('lcsc', c.lcsc + ' 查不到器件');
+  var dev = c.libraryDevice;
+  if (dev) {
+    var matches = await eda.lib_Device.search(dev.name, dev.libraryUuid, undefined, undefined, 50, 1);
+    var exact = (matches || []).find(function (candidate) {
+      return candidate.name === dev.name && candidate.libraryUuid === dev.libraryUuid;
+    });
+    if (!exact) fail('device', c.designator + ' 找不到對應的庫器件 ' + dev.name);
+  } else {
+    dev = await eda.lib_Device.getByLcscIds(c.lcsc);
+    if (!dev) fail('lcsc', c.lcsc + ' 查不到器件');
+  }
 
   var placed = await eda.sch_SourcePrimitiveComponent.add({
     projectId: ID.projectId,
@@ -421,7 +430,7 @@ for (var k = 0; k < DESIGN.components.length; k++) {
     if (!positioned || !positioned.ok) fail('component attribute ' + c.designator, attributeKey);
   }
   out.components.push({
-    designator: c.designator, lcsc: c.lcsc, name: dev.name, primitiveId: pid
+    designator: c.designator, lcsc: c.lcsc || null, name: dev.name, primitiveId: pid
   });
 
   var geo = await eda.sch_SourcePin.getGeometry({
@@ -1262,9 +1271,23 @@ async function applySchematicPaper() {
     undefined, { Size: { showTitle: false, showValue: false, value: DESIGN.schematicPaper } }
   );
   if (!resized) fail('schematic paper', '无法设置图纸为 ' + DESIGN.schematicPaper);
-  await delay(850, 'sheet-size');
-  var paper = (await eda.dmt_Schematic.getSchematicPageInfo(page.uuid)).titleBlockData;
-  out.schematicPaper = { requested: DESIGN.schematicPaper, width: paper.Width.value, height: paper.Height.value };
+  await eda.sch_Document.save();
+  await eda.sch_Document.waitForAllDocsConsistent();
+  // Title-block text can still show the old size after the drawing frame changes.
+  var expectedWidth = { A0: 4677, A1: 3311, A2: 2339, A3: 1654, A4: 1169 }[DESIGN.schematicPaper];
+  var paper;
+  for (var attempt = 0; attempt < 8; attempt++) {
+    await eda.dmt_Project.waitForReady();
+    var pageInfo = await eda.dmt_Schematic.getSchematicPageInfo(page.uuid);
+    paper = pageInfo && pageInfo.titleBlockData;
+    if (paper && Math.abs(Number(paper.Width?.value) - expectedWidth) < 35 && paper.Height?.value > 0) {
+      out.schematicPaper = { requested: DESIGN.schematicPaper, width: Number(paper.Width.value), height: Number(paper.Height.value) };
+      return;
+    }
+    await delay(750, 'sheet-size-' + attempt);
+  }
+  fail('schematic paper', '尺寸未同步：' + JSON.stringify({ size: paper?.Size?.value,
+    width: paper?.Width?.value, height: paper?.Height?.value }));
 }
 
 // Source 写文字与画布样式修改分阶段，以免异步源数据同步覆盖未保存图元。
@@ -1294,9 +1317,15 @@ if (DESIGN.schematicBlocks) {
     }
     var titleId = await makeBlockText(left + 16, top - 35, section.title);
     var noteId = await makeBlockText(left + 16, top - 56, section.note);
+    var annotations = [];
+    for (var item of section.annotations || []) {
+      var textId = await makeBlockText(item.at[0], item.at[1], item.text);
+      annotations.push(Object.assign({ primitiveId: textId }, item));
+    }
     out.schematicBlocks.push({
       title: section.title, note: section.note, bounds: section.bounds,
-      primitiveIds: [titleId, noteId]
+      primitiveIds: [titleId, noteId, ...annotations.map(function (item) { return item.primitiveId; })],
+      annotations: annotations
     });
   }
 
@@ -1308,7 +1337,7 @@ if (DESIGN.schematicBlocks) {
     var [left, bottom, right, top] = block.bounds;
     if (out.schematicPaper && (left < 0 || bottom < 0 ||
         right > out.schematicPaper.width || top > out.schematicPaper.height)) {
-      fail('schematic block ' + block.title, '区框超出图纸尺寸');
+      fail('schematic block ' + block.title, '区框超出图纸尺寸 ' + JSON.stringify(out.schematicPaper));
     }
     var frame = await eda.sch_PrimitiveRectangle.create(
       left, top, right - left, top - bottom, 0, 0, '#65758A', 'none', 1
@@ -1318,6 +1347,11 @@ if (DESIGN.schematicBlocks) {
     var note = await eda.sch_PrimitiveText.modify(block.primitiveIds[1],
       { fontSize: 11, textColor: '#33465C' });
     if (!frame || !heading || !note) fail('schematic block', '无法建立区框或设置说明样式: ' + block.title);
+    for (var item of block.annotations) {
+      var styled = await eda.sch_PrimitiveText.modify(item.primitiveId,
+        { fontSize: 14, bold: true, textColor: '#17355A' });
+      if (!styled) fail('schematic block ' + block.title, '无法设置标注样式: ' + item.text);
+    }
     block.primitiveIds.unshift(frame.getState_PrimitiveId());
   }
   var annotationSave = await eda.sch_Document.save();
@@ -1388,6 +1422,7 @@ for (var u = 0; u < out.components.length; u++) {
   if (cg && cg.ok) {
     out.components[u].uniqueId = cg.value.properties['Unique ID'] || null;
     out.components[u].lcsc = cg.value.properties['Supplier Part'] || out.components[u].lcsc;
+    out.components[u].manufacturerPart = cg.value.properties['Manufacturer Part'] || null;
     out.components[u].x = cg.value.x;
     out.components[u].y = cg.value.y;
   } else {

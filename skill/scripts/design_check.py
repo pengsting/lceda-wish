@@ -47,12 +47,19 @@ def validate_routes(routes, pins, where):
         if not isinstance(path, list) or len(path) < 2:
             errors.append(f"{label} 至少需要两个点")
             continue
+        valid = True
         for point in path:
             if isinstance(point, str) and point in pins:
                 routed.add(point)
             elif not (isinstance(point, list) and len(point) == 2
                       and all(_num(v) and math.isfinite(v) for v in point)):
                 errors.append(f"{label} 的点必须是该网络的引脚引用或有限的 [x, y] 坐标")
+                valid = False
+        if valid:
+            for segment, (start, end) in enumerate(zip(path, path[1:])):
+                if isinstance(start, list) and isinstance(end, list):
+                    if (start[0] == end[0]) == (start[1] == end[1]):
+                        errors.append(f"{label} 第 {segment + 1} 段须为非零水平或垂直线：{start} → {end}")
     if len(routed) < 2:
         errors.append(f"{where}.routes 必须直连至少两个不同的引脚")
     return errors
@@ -105,6 +112,31 @@ def validate_schematic_blocks(blocks, components):
             x, y = by_ref[ref].get("x"), by_ref[ref].get("y")
             if valid and (not _num(x) or not _num(y) or not (x1 < x < x2 and y1 < y < y2)):
                 errors.append(f"{where} 的位号 {ref} 需要位于区框内部的 x/y 坐标")
+        annotations = block.get("annotations", [])
+        if not isinstance(annotations, list):
+            errors.append(f"{where}.annotations 必须是数组")
+            continue
+        anchors = set()
+        for n, item in enumerate(annotations):
+            field = f"{where}.annotations[{n}]"
+            if not isinstance(item, dict):
+                errors.append(f"{field} 必须是对象")
+                continue
+            if not isinstance(item.get("ref"), str) or item["ref"] not in refs:
+                errors.append(f"{field}.ref 须是区内位号")
+            content = item.get("text")
+            if not isinstance(content, str) or not content.strip() or len(content.splitlines()) != 1:
+                errors.append(f"{field}.text 必须是一行非空文字")
+            at = item.get("at")
+            if not isinstance(at, list) or len(at) != 2 or not all(_num(v) and math.isfinite(v) for v in at):
+                errors.append(f"{field}.at 须是有效的 [x, y] 坐标")
+                continue
+            x, y = at
+            if valid and not (x1 + 8 < x < x2 - 8 and y1 + 8 < y < y2 - 66):
+                errors.append(f"{field}.at 需要避开区框边距及标题区")
+            if (x, y) in anchors:
+                errors.append(f"{field}.at 与另一条标注重叠")
+            anchors.add((x, y))
     return errors
 
 
@@ -145,7 +177,18 @@ def validate(design):
             seen[d] = i
 
         lcsc = c.get("lcsc")
-        if not isinstance(lcsc, str) or not lcsc.strip():
+        device = c.get("libraryDevice")
+        if device is not None:
+            if lcsc is not None:
+                errors.append(f"{where}（{d}）請在 lcsc 與 libraryDevice 中擇一")
+            if (not isinstance(device, dict) or set(device) != {"name", "libraryUuid"}
+                    or not isinstance(device.get("name"), str) or not device["name"].strip()
+                    or not isinstance(device.get("libraryUuid"), str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{32}", device["libraryUuid"])):
+                errors.append(f"{where}（{d}）libraryDevice 須提供精確器件名及 32 位庫 UUID")
+            if not pin_labels:
+                errors.append(f"{where}（{d}）libraryDevice 需要 wiringStyle 為 pin-labels")
+        elif not isinstance(lcsc, str) or not lcsc.strip():
             errors.append(f"{where}（{d or '?'}）缺少 lcsc：必须给立创 C 编号")
         elif not LCSC.match(lcsc.strip()):
             errors.append(
@@ -308,13 +351,41 @@ def validate(design):
         "nets": {k: sorted(f"{r}.{p}" for r, p in v) for k, v in net_pins.items()},
         "pins_used": len(pins_used_by),
     }
+    if pin_labels and not errors:
+        check_block_wiring(design, net_pins, errors)
     return errors, warnings, summary
+
+
+def check_block_wiring(design, net_pins, errors):
+    """Find components with local peers but no direct wire to any of them."""
+    net_components = [{ref for ref, _ in pins} for pins in net_pins.values()]
+    direct_groups = [
+        {point.split(".", 1)[0] for path in wire["routes"] for point in path
+         if isinstance(point, str)}
+        for wire in design.get("wires", []) if "routes" in wire
+    ]
+
+    def local_peers(groups, members):
+        peers = set()
+        for group in groups:
+            local = members & group
+            if len(local) >= 2:
+                peers.update(local)
+        return peers
+
+    for block in design.get("schematicBlocks", []):
+        members = set(block["components"])
+        missing = local_peers(net_components, members) - local_peers(direct_groups, members)
+        if missing:
+            refs = ", ".join(sorted(missing))
+            errors.append(f"功能区「{block['title']}」的 {refs} 缺少到同区器件的实线，请用 routes 直连")
 
 
 def main():
     ap = argparse.ArgumentParser(description="校验需求单 JSON 是否可生成")
     ap.add_argument("design")
     ap.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    ap.add_argument("--brief", action="store_true", help="只输出统计、错误与提醒")
     args = ap.parse_args()
 
     try:
@@ -328,8 +399,12 @@ def main():
         return 1
 
     errors, warnings, summary = validate(design)
+    nets = summary.get("nets", {})
 
     if args.json:
+        if args.brief:
+            summary = {key: value for key, value in summary.items() if key != "nets"}
+            summary["net_count"] = len(nets)
         print(json.dumps(
             {"ok": not errors, "errors": errors, "warnings": warnings, "summary": summary},
             ensure_ascii=False, indent=2))
@@ -337,10 +412,11 @@ def main():
 
     print(f"需求单: {args.design}")
     print(f"工程名: {summary.get('title')}")
-    print(f"器件  : {summary.get('components')}   网络: {len(summary.get('nets') or {})}"
+    print(f"器件  : {summary.get('components')}   网络: {len(nets)}"
           f"   引脚使用: {summary.get('pins_used')}")
-    for net, pins in (summary.get("nets") or {}).items():
-        print(f"  {net:<10} {', '.join(pins)}")
+    if not args.brief:
+        for net, pins in nets.items():
+            print(f"  {net:<10} {', '.join(pins)}")
 
     if warnings:
         print("\n提醒:")

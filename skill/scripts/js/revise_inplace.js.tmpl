@@ -21,18 +21,40 @@ function flatLine(raw) {
   return out;
 }
 
-await eda.dmt_Project.waitForReady();
-await delay(1200, 'init');
+// The canvas wire accessor gives independent endpoint pairs for the whole group.
+function canvasSegments(wire) {
+  var line = wire.getState_Line();
+  if (Array.isArray(line) && line.length % 4 === 0 && line.every(Number.isFinite)) {
+    var parts = [];
+    for (var i = 0; i < line.length; i += 4) parts.push(line.slice(i, i + 4));
+    return parts;
+  }
+  if (Array.isArray(line) && line.every(function (segment) {
+    return Array.isArray(segment) && segment.length === 4 && segment.every(Number.isFinite);
+  })) return line;
+  throw new Error('無法讀取導線群組的實際線段');
+}
 
-var boards = [];
+function straightKey(line) {
+  if (!Array.isArray(line) || line.length !== 4 || !line.every(Number.isFinite)) return null;
+  if ((line[0] === line[2]) === (line[1] === line[3])) return null;
+  return [line.slice(0, 2).join(','), line.slice(2).join(',')].sort().join(';');
+}
+
+function groupKey(paths) {
+  var keys = paths.map(straightKey);
+  return keys.every(Boolean) ? keys.sort().join('|') : null;
+}
+
+await eda.dmt_Project.waitForReady();
+await delay(2000, 'init');
+
+var board = null;
 for (var a = 0; a < 8; a++) {
   var got = await eda.dmt_Board.getAllBoardsInfo();
-  if (Array.isArray(got) && got.length) { boards = got; break; }
-  await delay(700, 'board-wait');
-}
-var board = null;
-for (var b = 0; b < boards.length; b++) {
-  if (boards[b].schematic) { board = boards[b]; break; }
+  board = Array.isArray(got) && got.find(function (item) { return item.schematic; });
+  if (board) break;
+  await delay(1000, 'board-wait');
 }
 if (!board) return JSON.stringify({ error: '工程里没有原理图' });
 
@@ -106,6 +128,19 @@ async function readAll() {
     }
   }
 
+  for (var wire of wires) {
+    if (!(PATCH.wireIds || []).includes(wire.primitiveId)) continue;
+    var canvasWire = await eda.sch_PrimitiveWire.get(wire.primitiveId);
+    if (canvasWire) wire.segments = canvasSegments(canvasWire);
+  }
+  for (var label of labels) {
+    if (!(PATCH.labelIds || []).includes(label.primitiveId)) continue;
+    var attr = await eda.sch_PrimitiveAttribute.get(label.primitiveId);
+    if (attr) {
+      label.visible = attr.getState_ValueVisible();
+      label.wireId = attr.getState_ParentPrimitiveId();
+    }
+  }
   return { components: comps, wires: wires, flags: flags, labels: labels, total: list.length };
 }
 
@@ -233,6 +268,90 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
       if (!w1 || !w1.ok) throw new Error(JSON.stringify(w1 && w1.error));
       rec.detail = { net: op.net, primitiveId: w1.value.primitiveId, line: op.line };
 
+    } else if (op.op === 'resize_wire') {
+      var segment = current.wires.find(function (item) {
+        return item.primitiveId === op.primitiveId && item.net === op.net;
+      });
+      var target = op.line;
+      var oldPaths = op.groupBefore || [op.from];
+      var targetPaths = op.groupAfter || [target];
+      var originalKey = groupKey(oldPaths);
+      var newKey = groupKey(targetPaths);
+      var originalWire = op.groupBefore && segment && await eda.sch_PrimitiveWire.get(segment.primitiveId);
+      var currentKey = segment && (op.groupBefore
+        ? originalWire && groupKey(canvasSegments(originalWire))
+        : straightKey(segment.line));
+      if (!originalKey || !newKey || !currentKey || (currentKey !== originalKey && currentKey !== newKey)) {
+        throw new Error('找不到幾何相符的導線或支路');
+      }
+      function contains(line, x, y) {
+        return x >= Math.min(line[0], line[2]) && x <= Math.max(line[0], line[2]) &&
+          y >= Math.min(line[1], line[3]) && y <= Math.max(line[1], line[3]);
+      }
+      var savedLabels = [];
+      for (var netLabel of current.labels) {
+        if (netLabel.net !== segment.net || !oldPaths.some(function (path) {
+          return contains(path, netLabel.x, netLabel.y);
+        })) continue;
+        var oldAttr = await eda.sch_PrimitiveAttribute.get(netLabel.primitiveId);
+        if (!oldAttr || oldAttr.getState_ParentPrimitiveId() !== op.primitiveId) continue;
+        savedLabels.push({ label: netLabel, attr: oldAttr });
+      }
+      if (savedLabels.length !== 1) throw new Error('無法確認此導線唯一的網名屬性');
+
+      var originalLabel = savedLabels[0].label;
+      var originalAttr = savedLabels[0].attr;
+      var style = {};
+      for (var key of ['color', 'fontName', 'fontSize', 'bold', 'italic', 'underLine',
+                        'alignMode', 'fillColor', 'keyVisible', 'valueVisible']) {
+        var getter = 'getState_' + key[0].toUpperCase() + key.slice(1);
+        var styleValue = originalAttr[getter]();
+        if (styleValue != null) style[key] = styleValue;
+      }
+      if (op.hiddenLabel) style.valueVisible = false;
+      var anchor = [originalLabel.x, originalLabel.y];
+      if (!targetPaths.some(function (path) { return contains(path, anchor[0], anchor[1]); })) {
+        if (style.valueVisible) throw new Error('位移會讓現有網標離開導線');
+        anchor = target.slice(0, 2);
+      }
+
+      var newLabelId = originalLabel.primitiveId;
+      var resizedWireId = op.primitiveId;
+      if (currentKey !== newKey) {
+        // The canvas wire API merges existing geometry when shrinking a segment.
+        var removed = await eda.sch_SourcePrimitiveWire.remove(
+          Object.assign({}, ID, { primitiveId: op.primitiveId })
+        );
+        if (removed && removed.ok === false) throw new Error('無法更換原導線');
+        if (op.groupAfter) {
+          await eda.sch_Document.waitForAllDocsConsistent();
+          var recreated = await eda.sch_PrimitiveWire.create(targetPaths, undefined,
+            originalWire.getState_Color(), originalWire.getState_LineWidth(), originalWire.getState_LineType());
+          if (!recreated) throw new Error('無法寫入伸縮後的母線與支路');
+          resizedWireId = recreated.getState_PrimitiveId();
+          await eda.sch_Document.save();
+        } else {
+          var replacement = await eda.sch_SourcePrimitiveWire.add(
+            Object.assign({}, ID, { line: target })
+          );
+          if (!replacement || !replacement.ok) throw new Error('無法寫入伸縮後的導線');
+          resizedWireId = replacement.value.primitiveId;
+        }
+        await eda.sch_Document.waitForAllDocsConsistent();
+        var restored = await eda.sch_SourcePrimitiveAttribute.addNetLabel(Object.assign({}, ID, {
+          x: anchor[0], y: anchor[1], rotation: originalLabel.rotation, net: op.net
+        }));
+        if (!restored || !restored.ok) throw new Error('無法恢復導線網名');
+        newLabelId = restored.value.primitiveId;
+        await eda.sch_Document.waitForAllDocsConsistent();
+        var styled = await eda.sch_PrimitiveAttribute.modify(newLabelId, style);
+        if (!styled) throw new Error('無法恢復網標的顯示屬性');
+      }
+      rec.detail = { primitiveId: op.primitiveId, resultId: resizedWireId, net: op.net, line: target,
+        segments: op.groupAfter, oldLabelId: originalLabel.primitiveId,
+        label: { primitiveId: newLabelId, point: anchor, visible: style.valueVisible,
+                 rotation: originalLabel.rotation } };
+
     } else if (op.op === 'remove_wire') {
       // 按网络 + 折线完全匹配（坐标允许 0.5 误差），避免误删别的线
       var hit = null;
@@ -274,8 +393,21 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
       rec.detail = { net: op.net, type: op.type, x: op.x, y: op.y, rotation: (op.rotation === undefined ? 270 : op.rotation) };
 
     } else if (op.op === 'move_label') {
-      var tl = pickOne(current.labels, op);
+      var pool = current.labels;
+      if (op.strict) {
+        pool = pool.filter(function (label) {
+          return label.net === op.net && label.x === op.from[0] && label.y === op.from[1];
+        });
+        if (pool.length !== 1) throw new Error('原位置沒有唯一符合的網標，請更新審查報告');
+      }
+      var tl = pickOne(pool, op);
       if (!tl) throw new Error('找不到匹配的网络标签');
+      if (op.wireId) {
+        var movingLabel = await eda.sch_PrimitiveAttribute.get(tl.primitiveId);
+        if (!movingLabel || movingLabel.getState_ParentPrimitiveId() !== op.wireId) {
+          throw new Error('網標所屬的導線已變更，請更新審查報告');
+        }
+      }
       var ul = await eda.sch_SourcePrimitiveAttribute.updateNetLabel({
         projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
         primitiveId: tl.primitiveId, net: op.net || tl.net,
@@ -283,7 +415,8 @@ for (var oi = 0; oi < (PATCH.ops || []).length; oi++) {
         rotation: (op.rotation === undefined ? tl.rotation : op.rotation)
       });
       if (!ul || !ul.ok) throw new Error(JSON.stringify(ul && ul.error));
-      rec.detail = { primitiveId: tl.primitiveId, net: tl.net, from: [tl.x, tl.y], to: [op.x, op.y], rotation: (op.rotation === undefined ? tl.rotation : op.rotation) };
+      rec.detail = { primitiveId: tl.primitiveId, net: tl.net, from: [tl.x, tl.y], to: [op.x, op.y],
+        rotation: (op.rotation === undefined ? tl.rotation : op.rotation), wireId: op.wireId };
 
     } else if (op.op === 'move_flag') {
       var tf = pickOne(current.flags, op);
@@ -345,7 +478,22 @@ out.netlistAfter = await readNetlist();
 
 // ---- 局部放大：核对某个小区域（符号朝向、叠字）时，整页图只有几十像素，看不清
 if (PATCH.zoomRegion) {
+  var zoomVisibility = [];
   try {
+    // A reopened editor renders named wires by default. Temporarily apply the
+    // review display settings, then restore the active canvas without saving.
+    var hiddenZoomWires = new Set(PATCH.hideLabelWires || []);
+    if (hiddenZoomWires.size) {
+      for (var zoomLabel of out.after.labels) {
+        var zoomAttr = await eda.sch_PrimitiveAttribute.get(zoomLabel.primitiveId);
+        if (!zoomAttr || !hiddenZoomWires.has(zoomAttr.getState_ParentPrimitiveId())) continue;
+        zoomVisibility.push([zoomLabel.primitiveId, zoomAttr.getState_ValueVisible()]);
+        if (!(await eda.sch_PrimitiveAttribute.modify(zoomLabel.primitiveId, { valueVisible: false }))) {
+          throw new Error('無法套用審查用網標顯示設定');
+        }
+      }
+      await eda.sch_Document.waitForAllDocsConsistent();
+    }
     var zr = PATCH.zoomRegion;
     var zres = await eda.sch_Document.renderRegion({
       projectId: ID.projectId, schematicName: ID.schematicName, pageName: ID.pageName,
@@ -362,7 +510,17 @@ if (PATCH.zoomRegion) {
     } else {
       out.zoomErr = JSON.stringify(zres && zres.error);
     }
-  } catch (e) { out.zoomErr = String(e && e.message); }
+  } catch (e) {
+    out.zoomErr = String(e && e.message);
+  } finally {
+    for (var previousVisibility of zoomVisibility) {
+      var restoredVisibility = await eda.sch_PrimitiveAttribute.modify(previousVisibility[0], {
+        valueVisible: previousVisibility[1]
+      });
+      if (!restoredVisibility) fail('render', '無法還原網標顯示設定');
+    }
+    if (zoomVisibility.length) await eda.sch_Document.waitForAllDocsConsistent();
+  }
 }
 
 // ---- 渲染整页，方便人直接看图判断（不用打开 EDA）

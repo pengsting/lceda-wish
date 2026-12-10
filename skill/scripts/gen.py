@@ -54,6 +54,22 @@ def count_gui_instances():
         return 0
 
 
+def session_blocker(project, sessions, allow_gui):
+    active = [session for session in sessions if session.get("status") == "alive"]
+    target = os.path.normcase(os.path.realpath(project))
+    if lceda_cli.matching_user_sessions(project, active) or any(
+        session.get("path") and os.path.normcase(os.path.realpath(session["path"])) == target
+        for session in active
+    ):
+        return "目標工程已有活動工作階段，請先儲存並關閉該工程。"
+    visible = [session for session in active if session.get("headless") is not True]
+    if any(not session.get("path") for session in visible):
+        return "有無法辨識目標的 EDA 視窗，請先儲存並關閉該視窗。"
+    if visible and not allow_gui:
+        return "有其他工程的 EDA 視窗。可先關閉，或確認後加 --allow-gui。"
+    return None
+
+
 def project_root():
     home = os.path.expanduser("~")
     return os.path.join(home, "Documents", "LCEDA-Pro", "projects")
@@ -233,6 +249,22 @@ def result_nets(result):
     return parse_netlist(result.get("netlist") or "")
 
 
+def print_wiring_summary(result, brief=False):
+    components = result.get("components") or []
+    nets = result_nets(result)
+    print(f"器件    : {len(components)}")
+    if not brief:
+        for component in components:
+            print(f"  {component.get('designator'):<4} {component.get('lcsc') or '':<8} {component.get('name')}")
+    print(f"网络    : {len(nets)}")
+    if brief:
+        print(f"接脚    : {sum(len(pins) for pins in nets.values())}")
+        return
+    for name, pins in nets.items():
+        joined = ", ".join(f"{ref}-{pin}" for ref, pin in pins)
+        print(f"  {name:<10} {joined}")
+
+
 def verify(design, result):
     """返回 (problems, warnings)。problems 决定 PASS/FAIL；warnings 只如实提示。"""
     problems = []
@@ -309,10 +341,18 @@ def verify(design, result):
             tuple(p.split(".", 1)) for p in w["pins"]
         )
     if design.get("wiringStyle") == "pin-labels":
-        wanted_parts = {part["designator"]: part["lcsc"] for part in design["components"]}
-        actual_parts = {part.get("designator"): part.get("lcsc") for part in result.get("components", [])}
-        if wanted_parts != actual_parts:
-            problems.append("器件位号与 LCSC 编号读回不匹配")
+        actual_parts = {part.get("designator"): part for part in result.get("components", [])}
+        if set(actual_parts) != {part["designator"] for part in design["components"]}:
+            problems.append("器件位號讀回不匹配")
+        for part in design["components"]:
+            ref = part["designator"]
+            actual = actual_parts.get(ref, {})
+            device = part.get("libraryDevice")
+            if device:
+                if actual.get("name") != device["name"] or actual.get("getErr"):
+                    problems.append(f"器件 {ref} 庫型號讀回不匹配")
+            elif actual.get("lcsc") != part["lcsc"]:
+                problems.append(f"器件 {ref} LCSC 編號讀回不匹配")
         extra_nets = sorted(set(nets) - set(expected_nets))
         if extra_nets:
             problems.append("网表包含未声明网络：" + ", ".join(extra_nets))
@@ -421,8 +461,10 @@ def run_stage(template_path, design, session, timeout):
 def build_ledger(design, result):
     """把本次生成的实际状态固化成账本：身份键、坐标、网络归属。"""
     comps = []
+    library_devices = {part["designator"]: part["libraryDevice"] for part in design["components"]
+                       if "libraryDevice" in part}
     for c in result.get("components") or []:
-        comps.append({
+        component = {
             "designator": c.get("designator"),
             "lcsc": c.get("lcsc"),
             "name": c.get("name"),
@@ -430,7 +472,10 @@ def build_ledger(design, result):
             "primitiveId": c.get("primitiveId"),
             "x": c.get("x"),
             "y": c.get("y"),
-        })
+        }
+        if component["designator"] in library_devices:
+            component["libraryDevice"] = library_devices[component["designator"]]
+        comps.append(component)
     nets = result_nets(result)
     return {
         "schema": 1,
@@ -463,8 +508,10 @@ def check_lock_before(lock, design):
         if c is None:
             problems.append(f"锁定器件 {d} 在改版需求单里缺失（不允许删除锁定器件）")
             continue
-        if c.get("lcsc") != lc.get("lcsc"):
-            problems.append(f"锁定器件 {d} 型号被改：{lc.get('lcsc')} -> {c.get('lcsc')}")
+        old_device = lc.get("libraryDevice") or lc.get("lcsc")
+        new_device = c.get("libraryDevice") or c.get("lcsc")
+        if new_device != old_device:
+            problems.append(f"锁定器件 {d} 型号被改：{old_device} -> {new_device}")
         for axis in ("x", "y"):
             if lc.get(axis) is not None and c.get(axis) != lc.get(axis):
                 problems.append(
@@ -488,7 +535,9 @@ def verify_lock_after(lock, result):
                 f"锁定器件 {d} 身份键变化：{lc.get('uniqueId')} -> {c.get('uniqueId')}"
                 "（说明走了删旧建新，PCB 关联会断）"
             )
-        if c.get("lcsc") != lc.get("lcsc"):
+        if lc.get("libraryDevice") and c.get("name") != lc["libraryDevice"]["name"]:
+            problems.append(f"锁定器件 {d} 库型号变化：{lc['libraryDevice']['name']} -> {c.get('name')}")
+        elif not lc.get("libraryDevice") and c.get("lcsc") != lc.get("lcsc"):
             problems.append(f"锁定器件 {d} 型号变化：{lc.get('lcsc')} -> {c.get('lcsc')}")
         if (c.get("x"), c.get("y")) != (lc.get("x"), lc.get("y")):
             problems.append(
@@ -523,7 +572,8 @@ def diff_ledgers(lock, new):
     for d, c in new_c.items():
         if d not in old_c:
             added.append(c)
-        elif (c.get("uniqueId"), c.get("lcsc"), c.get("x"), c.get("y")) == (
+        elif c.get("libraryDevice") == old_c[d].get("libraryDevice") and (
+                c.get("uniqueId"), c.get("lcsc"), c.get("x"), c.get("y")) == (
                 old_c[d].get("uniqueId"), old_c[d].get("lcsc"),
                 old_c[d].get("x"), old_c[d].get("y")):
             kept.append(c)
@@ -551,6 +601,10 @@ def main():
     ap = argparse.ArgumentParser(description="从需求单生成嘉立创EDA工程")
     ap.add_argument("--design", required=True, help="需求单 JSON 路径")
     ap.add_argument("--report", help="把完整结果写入该 JSON 文件")
+    ap.add_argument("--preview", help="把原理圖的 EDA 預覽另存為 PNG")
+    ap.add_argument("--brief", action="store_true", help="省略终端中的逐器件和逐网清单")
+    ap.add_argument("--schematic-only", action="store_true",
+                    help="完成原理图、网表和原理图 DRC 后结束")
     ap.add_argument("--out-dir", help="制造文件输出目录，默认与报告同目录")
     ap.add_argument("--keep-session", action="store_true", help="保留会话便于排查")
     ap.add_argument("--prefix", default=DEFAULT_PREFIX,
@@ -564,10 +618,16 @@ def main():
     ap.add_argument("--new", action="store_true",
                     help="同名工程已存在时也强制新建一版（默认拒绝，避免 auto-2/3/4 一路涨）")
     ap.add_argument("--allow-gui", dest="allow_gui", action="store_true",
-                    help="有 lceda-pro 进程在跑时也试跑（通常读不到网表，会失败回滚）")
+                    help="容許其他已識別工程的 GUI 視窗；目標工程仍須關閉")
     ap.add_argument("--full", action="store_true",
                     help="--into 时允许整页重画（默认禁止：用户指哪只能改哪，整页重来要显式声明）")
     args = ap.parse_args()
+    if args.preview:
+        preview_path = os.path.normcase(os.path.realpath(args.preview))
+        other_paths = {os.path.normcase(os.path.realpath(path))
+                       for path in (args.design, args.report, args.ledger) if path}
+        if not args.preview.lower().endswith(".png") or preview_path in other_paths:
+            ap.error("--preview 須指定獨立的 PNG 檔案")
 
     # 先校验需求单：毫秒级失败，不必等环境检查，也不留下半成品工程
     try:
@@ -575,6 +635,8 @@ def main():
     except Exception as exc:
         print(f"\n需求单有误: {exc}")
         return 2
+    if args.schematic_only:
+        design["skipPcb"] = True
 
     lock = None
     if args.lock:
@@ -611,7 +673,7 @@ def main():
         if design.get("schematicBlocks") and args.full:
             print("已有图页的分区框与说明需原地编辑，避免重复绘制。")
             return 2
-        if design.get("pcbPlacement") and not redraw:
+        if design.get("pcbPlacement") and not redraw and design.get("skipPcb") is not True:
             print("已有工程的 PCB 布局需用单独的修改流程，避免重复生成板框。")
             return 2
         design["title"] = reuse
@@ -646,8 +708,8 @@ def main():
             print(f"  确实要另开一版    : 加 --new")
             return 2
         design["title"] = unique_title(design, args.prefix)
-        if wanted and design["title"] != wanted:
-            print(f"\n工程名「{wanted}」已存在，本次使用「{design['title']}」")
+        if design["title"] != stem:
+            print(f"\n工程名「{stem}」已存在，本次使用「{design['title']}」")
 
     root = project_root()
     proj_dir = os.path.join(root, design["title"])
@@ -664,27 +726,17 @@ def main():
     if not ok:
         print("\n环境不满足，已终止。")
         return 2
-    gui = count_gui_instances()
-    if gui:
-        try:
-            sessions = lceda_cli.list_sessions()
-        except (lceda_cli.CliError, subprocess.TimeoutExpired) as exc:
-            print(f"无法查询 EDA 会话: {exc}")
-            sessions = None
-        matching = lceda_cli.matching_user_sessions(proj_path, sessions or [])
-        if matching:
-            print("已找到目标工程的 GUI 会话。当前无法在保持 GUI 开启时可靠回滚，"
-                  "请先保存并关闭该工程，再重试。")
+    try:
+        sessions = lceda_cli.list_sessions()
+    except (lceda_cli.CliError, subprocess.TimeoutExpired) as exc:
+        if count_gui_instances():
+            print(f"無法確認活動 EDA 工作階段：{exc}")
             return 2
-        unknown_user_project = any(
-            item.get("origin") == "user" and item.get("status") == "alive" and not item.get("path")
-            for item in sessions or []
-        )
-        if not args.allow_gui or sessions is None or unknown_user_project:
-            print(f"检测到 {gui} 个 lceda-pro 进程，未确认目标工程可独占。")
-            print("请保存并关闭 EDA 后重试。若已确认目标工程未开启，"
-                  "可加 --allow-gui 用独立无头会话试跑。")
-            return 2
+        sessions = []
+    blocker = session_blocker(proj_path, sessions, args.allow_gui)
+    if blocker:
+        print(blocker)
+        return 2
 
     session = None
     session2 = None
@@ -765,38 +817,44 @@ def main():
         shutil.copy2(backup, sch_file)
         print(f"已还原未通过判定的图纸: {backup}")
 
+    if args.preview and not problems:
+        try:
+            image = base64.b64decode(result.get("renderB64") or "", validate=True)
+            if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("EDA 未回傳 PNG")
+            os.makedirs(os.path.dirname(os.path.abspath(args.preview)), exist_ok=True)
+            with open(args.preview, "wb") as file:
+                file.write(image)
+            print(f"原理圖預覽已輸出：{args.preview}")
+        except (OSError, ValueError) as exc:
+            problems.append(f"圖紙已生成，PNG 預覽未輸出：{exc}")
+
     print("\n=== 生成结果 ===")
     print(f"工程名  : {design['title']}")
     print(f"工程路径: {proj_path if os.path.exists(proj_path) else '（未在默认位置找到）'}")
     print(f"板子    : {result.get('boardName')}")
     print(f"原理图  : {result.get('schematicName')} / {result.get('pageName')}")
-    print(f"PCB     : {result.get('pcbName')}")
+    if design.get("skipPcb") is True:
+        print("交付阶段: 原理图")
+    else:
+        print(f"PCB     : {result.get('pcbName')}")
 
-    comps = result.get("components") or []
-    print(f"器件    : {len(comps)}")
-    for c in comps:
-        print(f"  {c.get('designator'):<4} {c.get('lcsc'):<8} {c.get('name')}")
-
-    nets = result_nets(result)
-    print(f"网络    : {len(nets)}")
-    for name, pins in nets.items():
-        joined = ", ".join(f"{d}-{p}" for d, p in pins)
-        print(f"  {name:<10} {joined}")
+    print_wiring_summary(result, brief=args.brief)
 
     drc = result.get("drc") or {}
     pcb = result.get("pcb") or {}
     if design.get("skipPcb") is True:
-        pcb = {}
-    pdrc = pcb.get("drc") or {}
-    routing = pcb.get("routing") or {}
-    print(f"DRC     : 原理图 {drc.get('count')} 条 / PCB {pdrc.get('count')} 条")
-    frame = pcb.get("frameRect") or []
-    if len(frame) == 4:
-        span = (f"{frame[2] - frame[0]:.1f} x {frame[3] - frame[1]:.1f} mm")
+        print(f"DRC     : 原理图 {drc.get('count')} 条")
     else:
+        pdrc = pcb.get("drc") or {}
+        routing = pcb.get("routing") or {}
+        print(f"DRC     : 原理图 {drc.get('count')} 条 / PCB {pdrc.get('count')} 条")
+        frame = pcb.get("frameRect") or []
         span = "未知"
-    print(f"PCB     : 导入 {pcb.get('imported')} / 布线 {routing.get('successNetsCount')}"
-          f" of {routing.get('totalNetsCount')} / 板框 {span}")
+        if len(frame) == 4:
+            span = f"{frame[2] - frame[0]:.1f} x {frame[3] - frame[1]:.1f} mm"
+        print(f"PCB     : 导入 {pcb.get('imported')} / 布线 {routing.get('successNetsCount')}"
+              f" of {routing.get('totalNetsCount')} / 板框 {span}")
 
     flags = result.get("flags") or []
     labels = result.get("labels") or []
@@ -848,6 +906,7 @@ def main():
             print(f"  网络消失 : {', '.join(d['goneNets'])}")
 
     if args.report:
+        os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)
         slim = dict(result)
         slim.pop("artifacts", None)
         with open(args.report, "w", encoding="utf-8") as f:
