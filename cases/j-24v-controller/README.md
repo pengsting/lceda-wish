@@ -2,12 +2,16 @@
 
 这是 24V STM32 整板原理图的可复现案例。以本地工程的库器件、PCB 坐标与 JLCEDA 网表为基线，按原厂典型电路重排降压区。输入范围、输出电流与连接器额定值是设计审查项目。
 
+[查看高清整页原理图](schematic.png)
+
 | 功能块 | 电路 |
 | --- | --- |
-| 电源输入 | 24V 端子、保险丝、反接保护与 TVS |
-| 电源转换 | XL4015E1 降压到 5V、反馈与滤波，再由 AMS1117-3.3 供主控使用 |
+| 电源输入 | J2 为标称 24 V 输入，配有保险丝、反接保护和 TVS。允许输入范围待确认。 |
+| 电源转换 | `VIN_P` 和 `+5V` 跨区端口沿同一水平线排列，依次连接 XL4015E1 降压与 AMS1117-3.3 稳压。5 V 和 3.3 V 的设计负载待确认。 |
 | 主控 | STM32F103RCT6、去耦、时钟、复位与启动配置 |
-| 板外接口 | USB-C 母座与端接、CH340C 串口转换各画一区。D+、D− 用同名网标跨区，端接电阻和去耦电容分别在各自区内直连。另含 SWD、GPIO 排针和电源引出。 |
+| 板外接口 | USB-C 与 CH340C 各画一区，两侧的 D+、D− 网标成对对齐。J2、J4 旁标示用途和脚序，J3、J5、J6 标示第 1 脚与主要复用功能。 |
+
+J4 明确绑定基线使用的博穆 `2.54-1x6P直针` 库器件，采购编码为 `C37208`，封装为 `HDR-TH_6P-P2.54-V-M-1`。同一采购编码在 EDA 中也可能匹配到通用排针记录。
 
 ## 原厂资料查核
 
@@ -19,6 +23,13 @@
 | U4 · HXY AMS1117-3.3，SOT-223 | 原厂资料第 1 页核对固定 3.3V 脚位，第 3、4 页检查稳压条件。原厂 3.3V 输出精度的测试条件从 5.3V 输入起算。本案使用 5V 电源轨，实际负载和温度范围内的稳压裕量须在制造前确认。 [HXY 数据手册](https://datasheet.lcsc.com/datasheet/pdf/3bb1ebbd1f6b9e1147b4693dd60ec9de.pdf?productCode=C5346136#page=3) |
 
 ## 生成与验收
+
+从仓库根目录生成独立的原理图审查工程，并导出离线审查页。
+
+```bash
+python skill/scripts/gen.py --design cases/j-24v-controller/design.json --prefix preston-case-j-review --report cases/j-24v-controller/out/schematic-review/report.json --preview cases/j-24v-controller/out/schematic-review/schematic.png --schematic-only --brief
+python skill/scripts/review_web.py --design cases/j-24v-controller/design.json --report cases/j-24v-controller/out/schematic-review/report.json --export-html cases/j-24v-controller/out/schematic-review/review.html
+```
 
 从仓库根目录运行：
 
